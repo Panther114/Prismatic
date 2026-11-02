@@ -17,7 +17,7 @@ A lightweight music player for **Windows** and **macOS**. Built for everyday lis
 - **Open with & drag-and-drop** — double-click audio files, or drop files and folders anywhere in the window
 - **Now Playing** — audio-reactive visuals without a heavy desktop runtime
 - **Offline Studio** — export visuals on-device
-- **Playlists, redesigned** — accent-tinted cards, a hero header, now-playing equalizer, drag-to-reorder rows, remove with Undo
+- **Playlists** — compact table index, one-row header with Play/Shuffle, dense track rows with now-playing marker, drag-to-reorder, remove with Undo
 - **Playlist zip** — export a set as a zip of audio files; import zip to forge a playlist
 - **Desktop shell** — Tauri 2 on Windows/macOS (~2.5 MiB installer on Windows)
 - **Auto-update** — signed updates from GitHub Releases (2.1.2+)

@@ -101,34 +101,30 @@ function Equalizer({playing}: {playing: boolean}) {
   return <span className={`eq ${playing ? "on" : ""}`} aria-label={playing ? "Playing" : "Paused"}><i /><i /><i /></span>;
 }
 
-const PlaylistTile = memo(function PlaylistTile({playlist, byId, duration, onOpen, onPlay}: {
+const PlaylistRow = memo(function PlaylistRow({playlist, byId, duration, onOpen, onPlay}: {
   playlist: Playlist;
   byId: Map<string, Track>;
   duration: number;
   onOpen: () => void;
   onPlay: (shuffle: boolean) => void;
 }) {
-  const firstCover = useMemo(() => playlistCoverUrls(playlist.trackIds, byId)[0], [playlist.trackIds, byId]);
-  const accent = useAccent(firstCover, playlist.id);
+  const empty = !playlist.trackIds.length;
   return (
-    <div className="playlist-tile" style={{"--accent": accentCss(accent)} as CSSProperties}>
-      <div className="playlist-tile-art">
-        <button type="button" className="playlist-tile-open" onClick={onOpen} aria-label={`Open ${playlist.name}`}>
-          <PlaylistCover trackIds={playlist.trackIds} tracksById={byId} size={40} className="tile-cover" />
-        </button>
-        <span className="tile-actions">
-          <button type="button" className="icon-btn" disabled={!playlist.trackIds.length} onClick={() => onPlay(true)} title="Shuffle" aria-label={`Shuffle ${playlist.name}`}>
-            <Shuffle size={14} />
-          </button>
-          <button type="button" className="icon-btn tile-play" disabled={!playlist.trackIds.length} onClick={() => onPlay(false)} title="Play" aria-label={`Play ${playlist.name}`}>
-            <Play size={16} fill="currentColor" />
-          </button>
-        </span>
-      </div>
-      <button type="button" className="playlist-tile-copy" onClick={onOpen}>
+    <div className="pl-index-row">
+      <button type="button" className="pl-index-main" onClick={onOpen} aria-label={`Open ${playlist.name}`}>
+        <PlaylistCover trackIds={playlist.trackIds} tracksById={byId} size={32} className="pl-index-cover" />
         <strong>{playlist.name}</strong>
-        <small>{playlist.trackIds.length} track{playlist.trackIds.length === 1 ? "" : "s"} · {formatTotalDuration(duration)}</small>
+        <span className="pl-index-count">{playlist.trackIds.length}</span>
+        <span className="pl-index-time">{formatTotalDuration(duration)}</span>
       </button>
+      <span className="pl-index-actions">
+        <button type="button" className="icon-btn" disabled={empty} onClick={() => onPlay(true)} title="Shuffle" aria-label={`Shuffle ${playlist.name}`}>
+          <Shuffle size={13} />
+        </button>
+        <button type="button" className="icon-btn" disabled={empty} onClick={() => onPlay(false)} title="Play" aria-label={`Play ${playlist.name}`}>
+          <Play size={13} fill="currentColor" />
+        </button>
+      </span>
     </div>
   );
 });
@@ -276,11 +272,10 @@ export function PlaylistView({
 
   return (
     <div className="utility-view playlist-view">
-      <div className="utility-heading row">
-        <div>
-          <span>Playlists</span>
-          <h1>Your sets.</h1>
-          <p>Play, shuffle, export zip, or edit a set. Zip packs audio files for offline transfer.</p>
+      {openPlaylist ? null : <div className="pl-toolbar">
+        <div className="pl-toolbar-title">
+          <h1>Playlists</h1>
+          <span className="pl-toolbar-count">{playlists.length} playlist{playlists.length === 1 ? "" : "s"}</span>
         </div>
         <div className="playlist-heading-actions">
           {onImportZip ? (
@@ -292,47 +287,46 @@ export function PlaylistView({
             <Plus size={14} />Create playlist
           </button>
         </div>
-      </div>
+      </div>}
 
       {zipStatus ? <p className="playlist-share-status" role="status">{zipStatus}</p> : null}
 
       {openPlaylist ? (
         <div className="playlist-detail-view custom-scroll" style={{"--accent": accentCss(heroAccent)} as CSSProperties}>
-          <button type="button" className="back-link" onClick={() => setOpenId(null)}>
-            <ArrowLeft size={15} />View all playlists
-          </button>
           <header className="pl-hero">
-            <PlaylistCover trackIds={openPlaylist.trackIds} tracksById={byId} size={168} className="pl-hero-cover" />
+            <button type="button" className="pl-back" onClick={() => setOpenId(null)} title="All playlists" aria-label="Back to all playlists">
+              <ArrowLeft size={15} />
+            </button>
+            <PlaylistCover trackIds={openPlaylist.trackIds} tracksById={byId} size={56} className="pl-hero-cover" />
             <div className="pl-hero-copy">
-              <span className="eyebrow">Playlist</span>
               <h2>{openPlaylist.name}</h2>
               <p>{openPlaylist.trackIds.length} track{openPlaylist.trackIds.length === 1 ? "" : "s"} · {formatTotalDuration(durationOf(openPlaylist))}</p>
-              <div className="pl-hero-actions">
-                <button type="button" className="pl-play" disabled={!openPlaylist.trackIds.length} onClick={() => onPlay(openPlaylist, false)}>
-                  <Play size={15} fill="currentColor" />Play
-                </button>
-                <button type="button" className="pl-ghost" disabled={!openPlaylist.trackIds.length} onClick={() => onPlay(openPlaylist, true)}>
-                  <Shuffle size={14} />Shuffle
-                </button>
-                <span className="pl-hero-tools">
-                  {onExportZip ? (
-                    <button type="button" className="icon-btn" disabled={!openPlaylist.trackIds.length || zipBusy} onClick={() => onExportZip(openPlaylist)} title="Export as zip" aria-label={`Export ${openPlaylist.name} as zip`}>
-                      {zipBusy ? <LoaderCircle className="spin" size={14} /> : <Archive size={14} />}
-                    </button>
-                  ) : null}
-                  {onExport ? (
-                    <button type="button" className="icon-btn" disabled={!openPlaylist.trackIds.length || exporting} onClick={() => onExport(openPlaylist)} title="Export video" aria-label={`Export video ${openPlaylist.name}`}>
-                      {exporting ? <LoaderCircle className="spin" size={14} /> : <Clapperboard size={14} />}
-                    </button>
-                  ) : null}
-                  <button type="button" className="icon-btn" onClick={() => openEdit(openPlaylist)} title="Edit" aria-label={`Edit ${openPlaylist.name}`}>
-                    <Pencil size={14} />
+            </div>
+            <div className="pl-hero-actions">
+              <button type="button" className="pl-play" disabled={!openPlaylist.trackIds.length} onClick={() => onPlay(openPlaylist, false)}>
+                <Play size={13} fill="currentColor" />Play
+              </button>
+              <button type="button" className="pl-ghost" disabled={!openPlaylist.trackIds.length} onClick={() => onPlay(openPlaylist, true)}>
+                <Shuffle size={13} />Shuffle
+              </button>
+              <span className="pl-hero-tools">
+                {onExportZip ? (
+                  <button type="button" className="icon-btn" disabled={!openPlaylist.trackIds.length || zipBusy} onClick={() => onExportZip(openPlaylist)} title="Export as zip" aria-label={`Export ${openPlaylist.name} as zip`}>
+                    {zipBusy ? <LoaderCircle className="spin" size={14} /> : <Archive size={14} />}
                   </button>
-                  <button type="button" className="icon-btn danger" onClick={() => onDelete(openPlaylist.id, openPlaylist.name)} title="Delete" aria-label={`Delete ${openPlaylist.name}`}>
-                    <Trash2 size={14} />
+                ) : null}
+                {onExport ? (
+                  <button type="button" className="icon-btn" disabled={!openPlaylist.trackIds.length || exporting} onClick={() => onExport(openPlaylist)} title="Export video" aria-label={`Export video ${openPlaylist.name}`}>
+                    {exporting ? <LoaderCircle className="spin" size={14} /> : <Clapperboard size={14} />}
                   </button>
-                </span>
-              </div>
+                ) : null}
+                <button type="button" className="icon-btn" onClick={() => openEdit(openPlaylist)} title="Edit" aria-label={`Edit ${openPlaylist.name}`}>
+                  <Pencil size={14} />
+                </button>
+                <button type="button" className="icon-btn danger" onClick={() => onDelete(openPlaylist.id, openPlaylist.name)} title="Delete" aria-label={`Delete ${openPlaylist.name}`}>
+                  <Trash2 size={14} />
+                </button>
+              </span>
             </div>
           </header>
           <div className="playlist-detail-controls pl-sticky">
@@ -381,7 +375,8 @@ export function PlaylistView({
           </div>
           <div className="pl-columns" aria-hidden="true">
             <span>#</span>
-            <span>Song</span>
+            <span>Title</span>
+            <span className="pl-artist">Artist</span>
             <span className="song-album">Album</span>
             <span>Length</span>
             <span />
@@ -431,8 +426,9 @@ export function PlaylistView({
                     </span>
                     <span className="pl-song">
                       <TrackCover track={track} />
-                      <span className="track-copy"><strong>{track.title}</strong><small>{track.artist}</small></span>
+                      <strong>{track.title}</strong>
                     </span>
+                    <span className="pl-artist">{track.artist}</span>
                     <span className="song-album">{track.album || "Unknown album"}</span>
                     <time>{formatTime(track.duration)}</time>
                   </button>
@@ -462,9 +458,18 @@ export function PlaylistView({
           </div>
         </div>
       ) : (
-        <div className="playlist-tiles custom-scroll">
+        <div className="pl-table custom-scroll">
+          {playlists.length ? (
+            <div className="pl-index-columns" aria-hidden="true">
+              <span />
+              <span>Name</span>
+              <span>Tracks</span>
+              <span>Length</span>
+              <span />
+            </div>
+          ) : null}
           {playlists.map((playlist) => (
-            <PlaylistTile
+            <PlaylistRow
               key={playlist.id}
               playlist={playlist}
               byId={byId}

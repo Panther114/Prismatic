@@ -1,3 +1,20 @@
+# Prismatic 2.2.1
+
+## Cleaner, denser lists
+
+- **Playlist hover fixed** — hovering a playlist no longer stretches the card to the full height of the window or lifts it with a glow.
+- **Playlists as a table** — the playlist index is now a compact list (cover, name, track count, length) with Play and Shuffle revealed on hover, replacing the large tiles.
+- **Compact playlist page** — a single-row header (cover, name, Play, Shuffle, tools) replaces the full-height banner; track rows are 34 px with separate Title, Artist, Album and Length columns, a flat now-playing marker, and sticky column headers.
+- **Denser library** — song rows are 36 px with higher-contrast artist, album and length text, and bitrate values align with their column header.
+- **Flat, high-contrast surfaces** — square-cornered controls, solid primary buttons in place of gradients, no tinted backdrops, glows or hover lifts; queue drawer, context menu, dialogs and the playlist editor follow the same dense style.
+- Playlist actions in the sidebar appear on hover only.
+
+## Upgrade
+
+Install 2.2.1. Library under `Music/Prismatic` is preserved. No data or settings changes.
+
+---
+
 # Prismatic 2.2.0
 
 ## Full-library backup, a calmer player, and a nicer look

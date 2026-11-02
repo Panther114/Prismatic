@@ -8,7 +8,7 @@ import {CustomSelect} from "./CustomSelect";
 import {TrackContextMenu, type ContextMenuState} from "./TrackContextMenu";
 import {CoverImage} from "./CoverImage";
 
-const ROW_HEIGHT = 40;
+const ROW_HEIGHT = 36;
 const OVERSCAN = 7;
 
 type Props = {
