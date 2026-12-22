@@ -1,11 +1,12 @@
 import {describe, expect, it} from "vitest";
 import {orderByIds, selectRange} from "./LibraryView";
-import {formatTotalDuration, moveTrackId} from "./PlaylistView";
+import {formatTotalDuration} from "../lib/format";
+import {moveTrackId} from "./PlaylistView";
 import type {Track} from "../types";
 
 const track = (id: string): Track => ({
   id, sourceId: "music", fileName: `${id}.mp3`, relativePath: `${id}.mp3`, folder: "", mediaUrl: "", coverUrl: "",
-  waveformUrl: "", title: id, artist: "", album: "", duration: 1, bitrate: null, format: "MP3",
+   title: id, artist: "", album: "", duration: 1, bitrate: null, format: "MP3",
 });
 const list = ["a", "b", "c", "d", "e"].map(track);
 

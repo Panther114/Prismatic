@@ -231,7 +231,9 @@ jobs:
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
           tag="${{ github.ref_name }}"
-          notes=$(head -c 4000 RELEASE_NOTES.md | tr -d '\000' || true)
+          awk '/^---$/ {exit} {print}' RELEASE_NOTES.md > current-release.md
+          grep -Fxq "# Prismatic $version" current-release.md
+          notes=$(cat current-release.md)
 
           win_exe=$(find artifacts/windows -type f -name 'Prismatic_*_x64-setup.exe' | head -n1)
           win_sig=$(find artifacts/windows -type f -name 'Prismatic_*_x64-setup.exe.sig' | head -n1)
@@ -287,5 +289,5 @@ jobs:
               --verify-tag \
               --latest \
               --title "Prismatic $version" \
-              --notes-file RELEASE_NOTES.md
+              --notes-file current-release.md
           fi

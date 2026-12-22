@@ -1,3 +1,47 @@
+# Prismatic 2.4.0
+
+## Playback and sound processing
+
+- The Sound view includes automatic Windows output detection, headphone correction, AutoEQ import, tone presets, ten equalizer bands and optional crossfeed. The default Balanced profile applies 75% correction on a recognized Sony WH-1000XM5.
+- Loudness matching uses the measured library median. A look-ahead limiter controls peaks. Holding C compares the original at a matched level. E toggles the enhancer.
+- The volume slider uses a cubic curve. Migration preserves the previous playback gain. Existing songs are measured again in the background.
+
+## Library and playlists
+
+- Artist groups include individual collaborators. Album and artist views support search and sorting. Playback follows the displayed list, and manually queued entries can repeat.
+- Imports preserve playback. Files opened through the operating system can play without being copied. A persistent index tracks file moves.
+- Song details support album edits, multiple selections and optional file tagging. Removal requires confirmation. Managed Windows files move to the Recycle Bin. On macOS, removed files are kept in a hidden `.prismatic-trash` folder beside the originals.
+- Playlist navigation retains the open playlist. Long lists render visible rows and a small margin. Undo restores individual removed entries.
+
+## Visualization and export
+
+- Now Playing includes a live spectrum. The player stays available across views.
+- Studio produces stereo WebM exports at 48 kHz. Desktop exports are written to the output directory.
+
+---
+
+# Prismatic 2.3.0
+
+## Measured audio quality, sound enhancement, and artwork editing
+
+- **True quality score** — the Quality column now shows a 0–100 score measured from the decoded audio instead of the bitrate stored in the file. Lossy encoders delete all content above a fixed frequency, and that cut survives re-encoding, so a 128 kbps source saved as "320 kbps" now scores as a 128 kbps source. Scores are colour-graded (Excellent, High, Good, Fair, Low); hovering explains the measured bandwidth and the equivalent MP3 bitrate. Tracks are analysed once in the background (about 0.3 s each) and the result is cached.
+- **Volume normalization (on by default)** — each track plays at a similar loudness (−18 LUFS, ITU-R BS.1770 measurement) through one constant gain. There is no compression or limiting; quiet tracks are raised only as far as their peaks allow, so nothing clips. In a test library the loudness spread between tracks fell from 18.4 dB to about 3 dB.
+- **Headphone correction** — equalizes headphones toward the Harman reference response using AutoEQ measurements, with presets for ten models including the Sony WH-1000XM5. Off by default; Settings → Headphone correction.
+- **Headphone crossfeed** — optional Bauer-style crossfeed that reduces fatigue from hard-panned mixes.
+- **Album artwork** — right-click any cover (library rows, playlist rows, the player, Now Playing) to fetch artwork from Apple Music and NetEase, choose an image file, crop the current cover, or restore the original. Every image passes through a square crop step before saving. Custom covers are stored by Prismatic (audio files are not modified) and are included in backups.
+- **Rename** — right-click a track in the library or a playlist and choose Rename to change its title and artist.
+- **Settings** — audio settings come first; the import area is a compact panel instead of a large drop zone.
+
+## Fixes
+
+- The "resume at the last position" choice is now kept after a restart (preferences were saved with an outdated schema version).
+
+## Upgrade
+
+Install 2.3.0. Library under `Music/Prismatic` is preserved. The library sort "Bitrate" becomes "Quality". The first launch measures every track in the background.
+
+---
+
 # Prismatic 2.2.1
 
 ## Cleaner, denser lists

@@ -17,14 +17,20 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use symphonia::core::{
-    audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
-    formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
-};
 use tauri::{AppHandle, Emitter, Manager, State};
 use walkdir::{DirEntry, WalkDir};
 
+mod analysis;
 mod backup;
+mod covers;
+mod device;
+mod exports;
+mod recycle;
+mod scan;
+mod state;
+mod tags;
+
+use scan::scan_tracks;
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus"];
@@ -78,9 +84,14 @@ struct Settings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Override {
+    #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,13 +104,22 @@ struct DesktopTrack {
     folder: String,
     media_path: String,
     cover_path: Option<String>,
-    waveform_url: String,
     title: String,
     artist: String,
     album: String,
     duration: f64,
     bitrate: Option<u32>,
     format: String,
+    /// Measured quality and loudness; None until the background analyzer reaches the track.
+    quality: Option<analysis::TrackAnalysis>,
+    /// True when the artwork was set in Prismatic rather than embedded in the file.
+    custom_cover: bool,
+    /// The analyzer cannot decode this file.
+    unmeasurable: bool,
+    /// When the file joined the library, in milliseconds since the epoch.
+    added_at: u64,
+    /// Opened from elsewhere without being copied into the library.
+    external: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +137,8 @@ struct HealthInfo {
 #[serde(rename_all = "camelCase")]
 struct LibraryMeta {
     generation: u64,
+    /// Problems found and repaired in the background, reported once.
+    notices: Vec<String>,
     watch_folders: Vec<WatchFolder>,
     music_directory: String,
     data_root: String,
@@ -137,12 +159,15 @@ struct LibraryClearResult {
     failed_managed_files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Playlist {
     id: String,
     name: String,
     track_ids: Vec<String>,
+    /// "favorites" marks the built-in favourites list; its name is only a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -161,22 +186,26 @@ struct PlayerPrefs {
     library_mode: String,
     library_sort: String,
     compact_player: bool,
+    /// Everything else, including the sound settings, belongs to the window.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for PlayerPrefs {
     fn default() -> Self {
         Self {
-            schema_version: 3,
+            schema_version: 4,
             shuffle: false,
             repeat: "off".into(),
             volume: 0.86,
             muted: false,
             playback_rate: 1.0,
-            visualizer_quality: "low".into(),
+            visualizer_quality: "high".into(),
             resume_behavior: "position".into(),
             library_mode: "songs".into(),
             library_sort: "title".into(),
             compact_player: false,
+            extra: Default::default(),
         }
     }
 }
@@ -243,26 +272,21 @@ fn include_entry(entry: &DirEntry) -> bool {
     )
 }
 
-fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
-    fs::read_to_string(path)
+/// Read a cache file; anything unusable counts as absent.
+fn read_cache<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
+    fs::read(path)
         .ok()
-        .and_then(|value| serde_json::from_str(&value).ok())
+        .and_then(|value| serde_json::from_slice(&value).ok())
         .unwrap_or_default()
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(display_err)?;
-    }
-    let text = serde_json::to_string_pretty(value).map_err(display_err)?;
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    fs::write(&tmp, format!("{text}\n")).map_err(display_err)?;
-    fs::rename(&tmp, path).map_err(|error| {
-        let _ = fs::remove_file(&tmp);
-        display_err(error)
-    })
+/// Run file work on a worker thread so the window never waits for it.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(display_err)?
 }
 
 fn image_extension(bytes: &[u8]) -> &'static str {
@@ -306,29 +330,20 @@ fn cached_cover(paths: &LibraryPaths, id: &str, bytes: &[u8]) -> Option<String> 
     Some(file.to_string_lossy().into_owned())
 }
 
-/// After importing files into the managed music root, unhide matching track ids
-/// so a re-import of a previously removed track becomes visible again.
-fn unhide_imported_basenames(paths: &LibraryPaths, basenames: &[String]) -> Result<(), String> {
-    if basenames.is_empty() {
-        return Ok(());
-    }
-    let imported_ids: HashSet<String> = basenames
-        .iter()
-        .map(|name| track_id("music", name))
-        .collect();
-    let mut config = settings(paths);
-    let before = config.hidden.len();
-    config
-        .hidden
-        .retain(|id| !imported_ids.contains(id.as_str()));
-    if config.hidden.len() != before {
-        write_json(&paths.state_directory.join("settings.json"), &config)?;
-    }
-    Ok(())
+fn settings_path(paths: &LibraryPaths) -> PathBuf {
+    paths.state_directory.join("settings.json")
+}
+
+fn overrides_path(paths: &LibraryPaths) -> PathBuf {
+    paths.state_directory.join("library.json")
+}
+
+fn prefs_path(paths: &LibraryPaths) -> PathBuf {
+    paths.state_directory.join("player.json")
 }
 
 fn settings(paths: &LibraryPaths) -> Settings {
-    read_json(&paths.state_directory.join("settings.json"))
+    state::load(&settings_path(paths)).unwrap_or_default()
 }
 
 fn sources(paths: &LibraryPaths, config: &Settings) -> Vec<(String, PathBuf, String)> {
@@ -347,128 +362,17 @@ fn sources(paths: &LibraryPaths, config: &Settings) -> Vec<(String, PathBuf, Str
     result
 }
 
-fn scan_tracks(paths: &LibraryPaths) -> Result<Vec<DesktopTrack>, String> {
-    let config = settings(paths);
-    let hidden: HashSet<&str> = config.hidden.iter().map(String::as_str).collect();
-    let overrides: HashMap<String, Override> =
-        read_json(&paths.state_directory.join("library.json"));
-    let mut tracks = Vec::new();
-
-    for (source, root, label) in sources(paths, &config) {
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(&root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(include_entry)
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file() && is_audio(entry.path()))
-        {
-            let path = entry.path();
-            let relative = path
-                .strip_prefix(&root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let id = track_id(&source, &relative);
-            if hidden.contains(id.as_str()) {
-                continue;
-            }
-            let file_name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("Untitled")
-                .to_owned();
-            let fallback_title = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or("Untitled")
-                .to_owned();
-
-            let mut title = fallback_title;
-            let mut artist = "Unknown artist".to_owned();
-            let mut album = String::new();
-            let mut duration = 0.0;
-            let mut bitrate = None;
-            let mut format = path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("audio")
-                .to_uppercase();
-            let mut cover_path = None;
-
-            if let Ok(tagged) = Probe::open(path).and_then(|probe| probe.read()) {
-                let properties = tagged.properties();
-                duration = properties.duration().as_secs_f64();
-                bitrate = properties.audio_bitrate();
-                format = format!("{:?}", tagged.file_type());
-                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                    title = tag.title().map(|value| value.into_owned()).unwrap_or(title);
-                    artist = tag
-                        .artist()
-                        .map(|value| value.into_owned())
-                        .unwrap_or(artist);
-                    album = tag
-                        .album()
-                        .map(|value| value.into_owned())
-                        .unwrap_or_default();
-                    if let Some(picture) = tag.pictures().first() {
-                        cover_path = cached_cover(paths, &id, picture.data());
-                    }
-                }
-            }
-
-            if let Some(change) = overrides.get(&id) {
-                if let Some(value) = change
-                    .title
-                    .as_ref()
-                    .filter(|value| !value.trim().is_empty())
-                {
-                    title = value.trim().to_owned();
-                }
-                if let Some(value) = change
-                    .artist
-                    .as_ref()
-                    .filter(|value| !value.trim().is_empty())
-                {
-                    artist = value.trim().to_owned();
-                }
-            }
-
-            let parent = Path::new(&relative)
-                .parent()
-                .filter(|value| !value.as_os_str().is_empty())
-                .map(|value| format!("{label}/{}", value.to_string_lossy().replace('\\', "/")))
-                .unwrap_or_else(|| label.clone());
-            tracks.push(DesktopTrack {
-                id: id.clone(),
-                source_id: source.clone(),
-                file_name,
-                relative_path: relative,
-                folder: parent,
-                media_path: path.to_string_lossy().into_owned(),
-                cover_path,
-                waveform_url: format!("tauri-waveform:{id}"),
-                title,
-                artist,
-                album,
-                duration,
-                bitrate,
-                format,
-            });
-        }
-    }
-    tracks.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
-    });
-    Ok(tracks)
-}
+/// Files opened from outside the library, playable until the app closes.
+static EXTERNAL: Mutex<Vec<DesktopTrack>> = Mutex::new(Vec::new());
 
 fn find_track(paths: &LibraryPaths, id: &str) -> Result<DesktopTrack, String> {
+    let external = EXTERNAL
+        .lock()
+        .ok()
+        .and_then(|list| list.iter().find(|track| track.id == id).cloned());
+    if let Some(track) = external {
+        return Ok(track);
+    }
     scan_tracks(paths)?
         .into_iter()
         .find(|track| track.id == id)
@@ -494,9 +398,20 @@ fn allow_library_scope(app: &AppHandle, paths: &LibraryPaths) -> Result<(), Stri
 }
 
 fn start_watcher(paths: &LibraryPaths) -> Result<WatcherState, String> {
-    let mut watcher = notify::recommended_watcher(|event: notify::Result<notify::Event>| {
-        if event.is_ok() {
-            GENERATION.fetch_add(1, Ordering::Relaxed);
+    // Prismatic's own state (analysis cache, covers, prefs) lives inside the
+    // default library folder. Commands that change it bump the generation
+    // themselves, so its file events must not trigger library rescans.
+    let state_prefix = paths.state_directory.to_string_lossy().to_lowercase();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event {
+            let own_state = !event.paths.is_empty()
+                && event
+                    .paths
+                    .iter()
+                    .all(|path| path.to_string_lossy().to_lowercase().starts_with(&state_prefix));
+            if !own_state {
+                GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
         }
     })
     .map_err(display_err)?;
@@ -523,200 +438,364 @@ fn health() -> HealthInfo {
 }
 
 #[tauri::command]
-fn tracks(paths: State<LibraryPaths>) -> Result<Vec<DesktopTrack>, String> {
-    scan_tracks(&paths)
+async fn tracks(paths: State<'_, LibraryPaths>) -> Result<Vec<DesktopTrack>, String> {
+    let paths = paths.inner().clone();
+    blocking(move || scan_tracks(&paths)).await
 }
 
 #[tauri::command]
-fn library_meta(paths: State<LibraryPaths>) -> LibraryMeta {
-    let config = settings(&paths);
-    LibraryMeta {
-        generation: GENERATION.load(Ordering::Relaxed),
-        watch_folders: config.watch_folders,
-        music_directory: paths.music_directory.to_string_lossy().into_owned(),
-        data_root: paths.data_root.to_string_lossy().into_owned(),
-        mode: "local",
-        client_export: true,
-        shared_library: true,
-        offline_only: true,
-    }
+async fn library_meta(paths: State<'_, LibraryPaths>) -> Result<LibraryMeta, String> {
+    let paths = paths.inner().clone();
+    blocking(move || {
+        Ok(LibraryMeta {
+            generation: GENERATION.load(Ordering::Relaxed),
+            watch_folders: settings(&paths).watch_folders,
+            music_directory: paths.music_directory.to_string_lossy().into_owned(),
+            data_root: paths.data_root.to_string_lossy().into_owned(),
+            mode: "local",
+            client_export: true,
+            shared_library: true,
+            offline_only: true,
+            notices: state::take_notices(),
+        })
+    })
+    .await
 }
 
-#[tauri::command]
-fn update_track(
-    paths: State<LibraryPaths>,
-    id: String,
-    title: String,
-    artist: String,
-) -> Result<DesktopTrack, String> {
-    let mut overrides: HashMap<String, Override> =
-        read_json(&paths.state_directory.join("library.json"));
-    overrides.insert(
-        id.clone(),
-        Override {
-            title: Some(title.trim().to_owned()),
-            artist: Some(artist.trim().to_owned()),
-        },
-    );
-    write_json(&paths.state_directory.join("library.json"), &overrides)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    find_track(&paths, &id)
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateResult {
+    tracks: Vec<DesktopTrack>,
+    /// Songs whose file could not be written, with the reason.
+    failed: Vec<String>,
 }
 
-#[tauri::command]
-fn remove_track(
-    paths: State<LibraryPaths>,
-    id: String,
-    delete_file: bool,
-) -> Result<Vec<DesktopTrack>, String> {
-    let track = find_track(&paths, &id)?;
-    if delete_file && track.source_id == "music" {
-        let managed_root = paths.music_directory.canonicalize().map_err(display_err)?;
-        let target = PathBuf::from(&track.media_path)
-            .canonicalize()
-            .map_err(display_err)?;
-        ensure_managed_path(&managed_root, &target)?;
-        fs::remove_file(&target).map_err(display_err)?;
-    }
-    let mut config = settings(&paths);
-    if !config.hidden.contains(&id) {
-        config.hidden.push(id.clone());
-        write_json(&paths.state_directory.join("settings.json"), &config)?;
-    }
-    // A removed track may be re-imported later with the same stable id. Drop
-    // any old metadata override so the new file does not inherit stale text.
-    let mut overrides: HashMap<String, Override> =
-        read_json(&paths.state_directory.join("library.json"));
-    if overrides.remove(&id).is_some() {
-        write_json(&paths.state_directory.join("library.json"), &overrides)?;
-    }
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    scan_tracks(&paths)
-}
-
-#[tauri::command]
-fn clear_library(
-    paths: State<LibraryPaths>,
-    watcher: State<WatcherState>,
-) -> Result<LibraryClearResult, String> {
-    let tracks = scan_tracks(&paths)?;
-    let managed_root = paths.music_directory.canonicalize().map_err(display_err)?;
-    let mut deleted_managed_files = 0usize;
-    let mut preserved_external_files = 0usize;
-    let mut failed_managed_files = Vec::new();
-
-    for track in tracks {
-        if track.source_id != "music" {
-            preserved_external_files += 1;
-            continue;
-        }
-        let result = PathBuf::from(&track.media_path)
-            .canonicalize()
-            .map_err(display_err)
-            .and_then(|target| {
-                ensure_managed_path(&managed_root, &target)?;
-                fs::remove_file(&target).map_err(display_err)
-            });
-        match result {
-            Ok(()) => deleted_managed_files += 1,
-            Err(error) => failed_managed_files.push(format!("{}: {error}", track.file_name)),
+/// Change title, artist or album of one or more tracks. Without `write_files`
+/// the change is stored in Prismatic only.
+fn update_tracks_inner(
+    paths: &LibraryPaths,
+    ids: &[String],
+    edit: tags::TagEdit,
+    write_files: bool,
+) -> Result<UpdateResult, String> {
+    let clean = |value: Option<String>| value.map(|text| text.trim().to_owned());
+    let edit = tags::TagEdit {
+        title: clean(edit.title).filter(|value| !value.is_empty()),
+        artist: clean(edit.artist).filter(|value| !value.is_empty()),
+        album: clean(edit.album),
+    };
+    let mut failed = Vec::new();
+    let mut written = HashSet::new();
+    if write_files {
+        let wanted: HashSet<&String> = ids.iter().collect();
+        for track in scan_tracks(paths)?.iter().filter(|track| wanted.contains(&track.id)) {
+            let path = Path::new(&track.media_path);
+            match tags::write_tags(path, &edit) {
+                Ok(()) => {
+                    // The audio is unchanged, so its measurement stays valid.
+                    analysis::restamp(paths, &track.id, path);
+                    written.insert(track.id.clone());
+                }
+                Err(error) => failed.push(format!("{}: {error}", track.title)),
+            }
         }
     }
-
-    let previous = settings(&paths);
-    {
-        let mut active_watcher = watcher.0.lock().map_err(display_err)?;
-        for folder in previous.watch_folders {
-            let _ = active_watcher.unwatch(Path::new(&folder.path));
+    state::update(&overrides_path(paths), |overrides: &mut HashMap<String, Override>| {
+        for id in ids {
+            let entry = overrides.entry(id.clone()).or_default();
+            let in_file = written.contains(id);
+            for (slot, value) in [
+                (&mut entry.title, &edit.title),
+                (&mut entry.artist, &edit.artist),
+                (&mut entry.album, &edit.album),
+            ] {
+                if value.is_some() {
+                    *slot = if in_file { None } else { value.clone() };
+                }
+            }
         }
-    }
-    let config = Settings::default();
-    write_json(&paths.state_directory.join("settings.json"), &config)?;
-    write_json::<HashMap<String, Override>>(
-        &paths.state_directory.join("library.json"),
-        &HashMap::new(),
-    )?;
-    write_json::<Vec<Playlist>>(&playlists_path(&paths), &Vec::new())?;
-    let _ = fs::remove_dir_all(paths.state_directory.join("covers"));
-    let _ = fs::remove_dir_all(paths.state_directory.join("waveforms"));
+        overrides.retain(|_, change| {
+            change.title.is_some() || change.artist.is_some() || change.album.is_some()
+        });
+        Ok(())
+    })?;
     GENERATION.fetch_add(1, Ordering::Relaxed);
-
-    Ok(LibraryClearResult {
-        tracks: scan_tracks(&paths)?,
-        playlists: Vec::new(),
-        watch_folders: Vec::new(),
-        deleted_managed_files,
-        preserved_external_files,
-        failed_managed_files,
+    let wanted: HashSet<&String> = ids.iter().collect();
+    Ok(UpdateResult {
+        tracks: scan_tracks(paths)?
+            .into_iter()
+            .filter(|track| wanted.contains(&track.id))
+            .collect(),
+        failed,
     })
 }
 
-fn copy_to_library(paths: &LibraryPaths, source: &Path) -> Result<Option<String>, String> {
-    if !is_audio(source) {
-        return Ok(None);
-    }
-    let name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or("Invalid file name")?;
-    let mut destination = paths.music_directory.join(name);
-    if destination.exists() {
-        let source_size = fs::metadata(source).map_err(display_err)?.len();
-        let destination_size = fs::metadata(&destination).map_err(display_err)?.len();
-        let same_content = source_size == destination_size
-            && sha1_file(source)? == sha1_file(&destination)?;
-        if same_content {
-            // Already present — still return the basename so re-imports can unhide.
-            return Ok(Some(name.to_owned()));
+#[tauri::command]
+async fn update_tracks(
+    paths: State<'_, LibraryPaths>,
+    ids: Vec<String>,
+    edit: tags::TagEdit,
+    write_files: bool,
+) -> Result<UpdateResult, String> {
+    let paths = paths.inner().clone();
+    blocking(move || update_tracks_inner(&paths, &ids, edit, write_files)).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveResult {
+    tracks: Vec<DesktopTrack>,
+    removed: Vec<String>,
+    failed: Vec<String>,
+}
+
+/// Files in the library folder go to the Recycle Bin; files in watched folders
+/// belong to the listener and are only hidden.
+fn remove_tracks_inner(paths: &LibraryPaths, ids: &[String]) -> Result<RemoveResult, String> {
+    let wanted: HashSet<&String> = ids.iter().collect();
+    let targets: Vec<DesktopTrack> = scan_tracks(paths)?
+        .into_iter()
+        .filter(|track| wanted.contains(&track.id))
+        .collect();
+    let (managed, watched): (Vec<_>, Vec<_>) =
+        targets.into_iter().partition(|track| track.source_id == "music");
+    let mut failed = Vec::new();
+    let mut removed = HashSet::new();
+    let mut files = Vec::new();
+    for track in &managed {
+        let path = PathBuf::from(&track.media_path);
+        match ensure_managed_path(&paths.music_directory, &path) {
+            Ok(_) => files.push((track, path)),
+            Err(error) => failed.push(format!("{}: {error}", track.title)),
         }
-        let stem = source
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("audio");
-        let extension = source
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("mp3");
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        destination = paths
-            .music_directory
-            .join(format!("{stem}-{suffix:x}.{extension}"));
     }
-    fs::copy(source, &destination).map_err(display_err)?;
-    Ok(destination
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(ToOwned::to_owned))
+    let kept: HashMap<PathBuf, String> =
+        recycle::recycle(&files.iter().map(|(_, path)| path.clone()).collect::<Vec<_>>())
+            .into_iter()
+            .collect();
+    for (track, path) in &files {
+        match kept.get(path) {
+            Some(error) => failed.push(format!("{}: {error}", track.title)),
+            None => {
+                removed.insert(track.id.clone());
+            }
+        }
+    }
+    scan::forget(paths, &removed);
+    if !watched.is_empty() {
+        state::update(&settings_path(paths), |config: &mut Settings| {
+            for track in &watched {
+                if !config.hidden.contains(&track.id) {
+                    config.hidden.push(track.id.clone());
+                }
+            }
+            Ok(())
+        })?;
+        removed.extend(watched.iter().map(|track| track.id.clone()));
+    }
+    state::update(&overrides_path(paths), |overrides: &mut HashMap<String, Override>| {
+        overrides.retain(|id, _| !removed.contains(id));
+        Ok(())
+    })?;
+    for id in &removed {
+        covers::remove_custom(paths, id);
+    }
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    Ok(RemoveResult {
+        tracks: scan_tracks(paths)?,
+        removed: removed.into_iter().collect(),
+        failed,
+    })
 }
 
 #[tauri::command]
-fn import_paths(
-    paths: State<LibraryPaths>,
-    files: Vec<String>,
-) -> Result<Vec<DesktopTrack>, String> {
-    let mut imported_names = Vec::new();
-    for file in files {
-        if let Some(name) = copy_to_library(&paths, Path::new(&file))? {
-            imported_names.push(name);
-        }
-    }
-    unhide_imported_basenames(&paths, &imported_names)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    scan_tracks(&paths)
+async fn remove_tracks(
+    paths: State<'_, LibraryPaths>,
+    ids: Vec<String>,
+) -> Result<RemoveResult, String> {
+    let paths = paths.inner().clone();
+    blocking(move || remove_tracks_inner(&paths, &ids)).await
 }
 
-/// Files and folders (from "Open with", drag-and-drop or the command line)
-/// reduced to the audio files inside them. Folders are scanned a few levels deep.
-fn expand_audio_paths(inputs: &[String]) -> Vec<PathBuf> {
+/// Undo for `remove_tracks` on watched files, which are only hidden.
+#[tauri::command]
+async fn restore_hidden(
+    paths: State<'_, LibraryPaths>,
+    ids: Vec<String>,
+) -> Result<Vec<DesktopTrack>, String> {
+    let paths = paths.inner().clone();
+    blocking(move || {
+        state::update(&settings_path(&paths), |config: &mut Settings| {
+            config.hidden.retain(|id| !ids.contains(id));
+            Ok(())
+        })?;
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        scan_tracks(&paths)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn clear_library(app: AppHandle) -> Result<LibraryClearResult, String> {
+    blocking(move || {
+        let paths = app.state::<LibraryPaths>().inner().clone();
+        let tracks = scan_tracks(&paths)?;
+        let total = tracks.len();
+        let managed: Vec<PathBuf> = tracks
+            .iter()
+            .filter(|track| track.source_id == "music")
+            .map(|track| PathBuf::from(&track.media_path))
+            .collect();
+        for path in &managed {
+            ensure_managed_path(&paths.music_directory, path)?;
+        }
+        let failed_managed_files: Vec<String> = recycle::recycle(&managed)
+            .into_iter()
+            .map(|(path, error)| {
+                format!("{}: {error}", path.file_name().unwrap_or_default().to_string_lossy())
+            })
+            .collect();
+
+        let previous = settings(&paths);
+        {
+            let watcher = app.state::<WatcherState>();
+            let mut active_watcher = watcher.0.lock().map_err(display_err)?;
+            for folder in previous.watch_folders {
+                let _ = active_watcher.unwatch(Path::new(&folder.path));
+            }
+        }
+        state::update(&settings_path(&paths), |config: &mut Settings| {
+            *config = Settings::default();
+            Ok(())
+        })?;
+        state::update(&overrides_path(&paths), |all: &mut HashMap<String, Override>| {
+            all.clear();
+            Ok(())
+        })?;
+        state::update(&playlists_path(&paths), |all: &mut Vec<Playlist>| {
+            all.clear();
+            Ok(())
+        })?;
+        scan::forget(&paths, &scan::known_ids(&paths));
+        let _ = fs::remove_dir_all(paths.state_directory.join("covers"));
+        let _ = fs::remove_dir_all(paths.state_directory.join("waveforms"));
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+
+        Ok(LibraryClearResult {
+            tracks: scan_tracks(&paths)?,
+            playlists: Vec::new(),
+            watch_folders: Vec::new(),
+            deleted_managed_files: managed.len() - failed_managed_files.len(),
+            preserved_external_files: total - managed.len(),
+            failed_managed_files,
+        })
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResult {
+    tracks: Vec<DesktopTrack>,
+    /// Ids of all imported files, including those that were already present.
+    ids: Vec<String>,
+    added: usize,
+    duplicates: usize,
+    /// Files that could not be copied, with the reason.
+    failed: Vec<String>,
+}
+
+fn unused_destination(directory: &Path, name: &str) -> PathBuf {
+    let wanted = directory.join(name);
+    if !wanted.exists() {
+        return wanted;
+    }
+    let part = |value: Option<&std::ffi::OsStr>, fallback: &str| {
+        value.and_then(|value| value.to_str()).unwrap_or(fallback).to_owned()
+    };
+    let stem = part(Path::new(name).file_stem(), "audio");
+    let extension = part(Path::new(name).extension(), "mp3");
+    (2..)
+        .map(|n| directory.join(format!("{stem} ({n}).{extension}")))
+        .find(|path| !path.exists())
+        .expect("an unused number exists")
+}
+
+/// Copy files into the library. One unreadable file never stops the others.
+fn import_files(paths: &LibraryPaths, files: &[PathBuf]) -> Result<ImportResult, String> {
+    let mut by_size = backup::root_files_by_size(paths);
+    let mut present = Vec::new();
+    let (mut added, mut duplicates) = (0, 0);
+    let mut failed = Vec::new();
+    for source in files {
+        let copy = || -> Result<(PathBuf, bool), String> {
+            // Already part of the library folder.
+            if source.starts_with(&paths.music_directory) {
+                return Ok((source.clone(), false));
+            }
+            let name = source
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or("Invalid file name")?;
+            let size = fs::metadata(source).map_err(display_err)?.len();
+            if let Some(candidates) = by_size.get(&size) {
+                let digest = sha1_file(source)?;
+                if let Some(same) = candidates
+                    .iter()
+                    .find(|path| sha1_file(path).is_ok_and(|other| other == digest))
+                {
+                    return Ok((same.clone(), false));
+                }
+            }
+            // Copy under a hidden name so a half-copied file is never scanned.
+            let partial = paths.music_directory.join(format!(".import-{name}.partial"));
+            let destination = unused_destination(&paths.music_directory, name);
+            fs::copy(source, &partial)
+                .and_then(|_| fs::rename(&partial, &destination))
+                .map_err(|error| {
+                    let _ = fs::remove_file(&partial);
+                    display_err(error)
+                })?;
+            Ok((destination, true))
+        };
+        match copy() {
+            Ok((path, true)) => {
+                added += 1;
+                if let Ok(info) = fs::metadata(&path) {
+                    by_size.entry(info.len()).or_default().push(path.clone());
+                }
+                present.push(path);
+            }
+            Ok((path, false)) => {
+                duplicates += 1;
+                present.push(path);
+            }
+            Err(error) => failed.push(format!(
+                "{}: {error}",
+                source.file_name().unwrap_or_default().to_string_lossy()
+            )),
+        }
+    }
+    let ids = scan::adopt(paths, &present)?;
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    Ok(ImportResult {
+        tracks: scan_tracks(paths)?,
+        ids,
+        added,
+        duplicates,
+        failed,
+    })
+}
+
+/// Files and folders (from the file picker, drag-and-drop or the command line)
+/// reduced to the audio files inside them. `depth` counts subfolder levels.
+fn expand_audio_paths(inputs: &[String], depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for input in inputs {
         let path = PathBuf::from(input);
         if path.is_dir() {
             let mut found: Vec<PathBuf> = WalkDir::new(&path)
-                .max_depth(4)
+                .max_depth(depth.saturating_add(1))
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(include_entry)
@@ -726,40 +805,63 @@ fn expand_audio_paths(inputs: &[String]) -> Vec<PathBuf> {
                 .collect();
             found.sort();
             out.extend(found);
-        } else if path.is_file() && is_audio(&path) {
+        } else if is_audio(&path) {
+            // A missing file is reported by the import instead of being skipped.
             out.push(path);
         }
     }
     out
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OpenAudioResult {
-    tracks: Vec<DesktopTrack>,
-    /// Ids of the opened files, in the order they were given.
-    ids: Vec<String>,
+#[tauri::command]
+async fn import_paths(
+    paths: State<'_, LibraryPaths>,
+    files: Vec<String>,
+    depth: Option<usize>,
+) -> Result<ImportResult, String> {
+    let paths = paths.inner().clone();
+    blocking(move || import_files(&paths, &expand_audio_paths(&files, depth.unwrap_or(3)))).await
 }
 
-/// Import audio files or folders into the library and report which tracks they became.
-#[tauri::command]
-fn open_audio_files(
-    paths: State<LibraryPaths>,
-    files: Vec<String>,
-) -> Result<OpenAudioResult, String> {
-    let mut names = Vec::new();
-    for file in expand_audio_paths(&files) {
-        if let Some(name) = copy_to_library(&paths, &file)? {
-            names.push(name);
+/// Make files from elsewhere playable without copying them. Files that are
+/// already in the library resolve to their library entry.
+fn open_external_inner(paths: &LibraryPaths, files: &[PathBuf]) -> Result<Vec<DesktopTrack>, String> {
+    let lower = |path: &str| path.to_lowercase();
+    let library: HashMap<String, DesktopTrack> = scan_tracks(paths)?
+        .into_iter()
+        .map(|track| (lower(&track.media_path), track))
+        .collect();
+    let mut external = EXTERNAL.lock().map_err(display_err)?;
+    let mut opened = Vec::new();
+    for path in files {
+        let text = path.to_string_lossy().into_owned();
+        if let Some(track) = library.get(&lower(&text)) {
+            opened.push(track.clone());
+            continue;
         }
+        let track = scan::external_track(paths, path);
+        external.retain(|known| known.id != track.id);
+        external.push(track.clone());
+        opened.push(track);
     }
-    unhide_imported_basenames(&paths, &names)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    let ids = names.iter().map(|name| track_id("music", name)).collect();
-    Ok(OpenAudioResult {
-        tracks: scan_tracks(&paths)?,
-        ids,
+    Ok(opened)
+}
+
+#[tauri::command]
+async fn open_external(app: AppHandle, files: Vec<String>) -> Result<Vec<DesktopTrack>, String> {
+    blocking(move || {
+        let files: Vec<PathBuf> = expand_audio_paths(&files, 3)
+            .into_iter()
+            .filter(|path| path.is_file())
+            .collect();
+        let opened = open_external_inner(&app.state::<LibraryPaths>(), &files)?;
+        let scope = app.asset_protocol_scope();
+        for track in opened.iter().filter(|track| track.external) {
+            scope.allow_file(&track.media_path).map_err(display_err)?;
+        }
+        Ok(opened)
     })
+    .await
 }
 
 /// Paths the app was launched with, kept until the frontend is ready for them.
@@ -784,165 +886,70 @@ fn launch_paths(args: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ImportBytesFile {
-    file_name: String,
-    bytes: Vec<u8>,
-}
-
-/// Write raw audio bytes into the managed library.
 #[tauri::command]
-fn import_audio_bytes(
-    paths: State<LibraryPaths>,
-    files: Vec<ImportBytesFile>,
-) -> Result<Vec<DesktopTrack>, String> {
-    let mut imported_names = Vec::new();
-    for file in files {
-        let safe = Path::new(&file.file_name)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("track.mp3");
-        if !is_audio(Path::new(safe)) {
-            continue;
+async fn add_watch_folder(app: AppHandle, folder_path: String) -> Result<Vec<WatchFolder>, String> {
+    blocking(move || {
+        let paths = app.state::<LibraryPaths>().inner().clone();
+        let path = PathBuf::from(folder_path);
+        if !path.is_dir() {
+            return Err("Path is not a folder".into());
         }
-        let mut destination = paths.music_directory.join(safe);
-        if destination.exists() {
-            let existing = fs::metadata(&destination).map_err(display_err)?.len();
-            let same_content = existing == file.bytes.len() as u64
-                && sha1_file(&destination)? == sha1_bytes(&file.bytes);
-            if same_content {
-                imported_names.push(safe.to_owned());
-                continue;
-            }
-            let stem = Path::new(safe)
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or("audio");
-            let extension = Path::new(safe)
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("mp3");
-            let suffix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            destination = paths
-                .music_directory
-                .join(format!("{stem}-{suffix:x}.{extension}"));
+        let canonical = path.canonicalize().map_err(display_err)?;
+        let id = source_id(&canonical);
+        if settings(&paths).watch_folders.iter().any(|folder| folder.id == id) {
+            return Ok(settings(&paths).watch_folders);
         }
-        fs::write(&destination, &file.bytes).map_err(display_err)?;
-        if let Some(name) = destination
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(ToOwned::to_owned)
-        {
-            imported_names.push(name);
-        }
-    }
-    unhide_imported_basenames(&paths, &imported_names)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    scan_tracks(&paths)
-}
-
-#[tauri::command]
-fn import_folder(
-    paths: State<LibraryPaths>,
-    folder_path: String,
-    max_depth: usize,
-) -> Result<Vec<DesktopTrack>, String> {
-    let root = PathBuf::from(folder_path);
-    if !root.is_dir() {
-        return Err("Path is not a folder".into());
-    }
-    // WalkDir depth: 0 = root only (no children). Files in the chosen folder are depth 1.
-    // UI depth 0 ⇒ only that folder; UI depth N ⇒ N subfolder levels under it.
-    // So max_depth = folder_depth + 1 (not +2).
-    let walk_depth = max_depth.saturating_add(1);
-    let mut imported_names = Vec::new();
-    for entry in WalkDir::new(&root)
-        .max_depth(walk_depth)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file() && is_audio(entry.path()))
-    {
-        // Enforce UI depth: parts under root (file depth = relative components after root − 1 for file).
-        let rel = entry
-            .path()
-            .strip_prefix(&root)
-            .unwrap_or(entry.path());
-        let file_depth = rel.components().count().saturating_sub(1);
-        if file_depth > max_depth {
-            continue;
-        }
-        if let Some(name) = copy_to_library(&paths, entry.path())? {
-            imported_names.push(name);
-        }
-    }
-    unhide_imported_basenames(&paths, &imported_names)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    scan_tracks(&paths)
-}
-
-#[tauri::command]
-fn add_watch_folder(
-    app: AppHandle,
-    paths: State<LibraryPaths>,
-    watcher: State<WatcherState>,
-    folder_path: String,
-) -> Result<Vec<WatchFolder>, String> {
-    let path = PathBuf::from(folder_path);
-    if !path.is_dir() {
-        return Err("Path is not a folder".into());
-    }
-    let canonical = path.canonicalize().map_err(display_err)?;
-    let mut config = settings(&paths);
-    let id = source_id(&canonical);
-    if !config.watch_folders.iter().any(|folder| folder.id == id) {
-        let label = canonical
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
-        config.watch_folders.push(WatchFolder {
-            id,
-            path: canonical.to_string_lossy().into_owned(),
-            label,
-            enabled: true,
-        });
-        write_json(&paths.state_directory.join("settings.json"), &config)?;
-        allow_library_scope(&app, &paths)?;
-        watcher
+        app.state::<WatcherState>()
             .0
             .lock()
             .map_err(display_err)?
             .watch(&canonical, RecursiveMode::Recursive)
             .map_err(display_err)?;
+        let folders = state::update(&settings_path(&paths), |config: &mut Settings| {
+            let label = canonical
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
+            config.watch_folders.push(WatchFolder {
+                id,
+                path: canonical.to_string_lossy().into_owned(),
+                label,
+                enabled: true,
+            });
+            Ok(config.watch_folders.clone())
+        })?;
+        allow_library_scope(&app, &paths)?;
         GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(config.watch_folders)
+        Ok(folders)
+    })
+    .await
 }
 
 #[tauri::command]
-fn remove_watch_folder(
-    paths: State<LibraryPaths>,
-    watcher: State<WatcherState>,
-    id: String,
-) -> Result<Vec<WatchFolder>, String> {
-    let mut config = settings(&paths);
-    let removed = config
-        .watch_folders
-        .iter()
-        .find(|folder| folder.id == id)
-        .map(|folder| PathBuf::from(&folder.path));
-    config.watch_folders.retain(|folder| folder.id != id);
-    write_json(&paths.state_directory.join("settings.json"), &config)?;
-    if let Some(path) = removed {
-        let _ = watcher.0.lock().map_err(display_err)?.unwatch(&path);
-    }
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    Ok(config.watch_folders)
+async fn remove_watch_folder(app: AppHandle, id: String) -> Result<Vec<WatchFolder>, String> {
+    blocking(move || {
+        let paths = app.state::<LibraryPaths>().inner().clone();
+        let removed = settings(&paths)
+            .watch_folders
+            .into_iter()
+            .find(|folder| folder.id == id);
+        let folders = state::update(&settings_path(&paths), |config: &mut Settings| {
+            config.watch_folders.retain(|folder| folder.id != id);
+            Ok(config.watch_folders.clone())
+        })?;
+        if let Some(folder) = removed {
+            let _ = app
+                .state::<WatcherState>()
+                .0
+                .lock()
+                .map_err(display_err)?
+                .unwatch(Path::new(&folder.path));
+        }
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        Ok(folders)
+    })
+    .await
 }
 
 fn now_iso() -> String {
@@ -956,156 +963,107 @@ fn playlists_path(paths: &LibraryPaths) -> PathBuf {
 }
 
 #[tauri::command]
-fn playlists(paths: State<LibraryPaths>) -> Vec<Playlist> {
-    read_json(&playlists_path(&paths))
+async fn playlists(paths: State<'_, LibraryPaths>) -> Result<Vec<Playlist>, String> {
+    let paths = paths.inner().clone();
+    blocking(move || state::load(&playlists_path(&paths))).await
 }
 
 #[tauri::command]
-fn create_playlist(
-    paths: State<LibraryPaths>,
+async fn create_playlist(
+    paths: State<'_, LibraryPaths>,
     name: String,
     track_ids: Vec<String>,
+    kind: Option<String>,
 ) -> Result<Playlist, String> {
-    let mut list: Vec<Playlist> = read_json(&playlists_path(&paths));
-    let now = now_iso();
-    let id_seed = format!("{}:{}:{}", name, now, list.len());
-    let playlist = Playlist {
-        id: format!("pl-{}", &sha1_hex(&id_seed)[..12]),
-        name: if name.trim().is_empty() {
-            "New playlist".into()
-        } else {
-            name.trim().into()
-        },
-        track_ids,
-        created_at: now.clone(),
-        updated_at: now,
-    };
-    list.push(playlist.clone());
-    write_json(&playlists_path(&paths), &list)?;
-    Ok(playlist)
+    let paths = paths.inner().clone();
+    blocking(move || {
+        state::update(&playlists_path(&paths), |list: &mut Vec<Playlist>| {
+            let now = now_iso();
+            let id_seed = format!("{}:{}:{}", name, now, list.len());
+            let playlist = Playlist {
+                id: format!("pl-{}", &sha1_hex(&id_seed)[..12]),
+                name: if name.trim().is_empty() {
+                    "New playlist".into()
+                } else {
+                    name.trim().into()
+                },
+                track_ids,
+                kind,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            list.push(playlist.clone());
+            Ok(playlist)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-fn update_playlist(
-    paths: State<LibraryPaths>,
+async fn update_playlist(
+    paths: State<'_, LibraryPaths>,
     id: String,
     name: Option<String>,
     track_ids: Option<Vec<String>>,
+    kind: Option<String>,
 ) -> Result<Playlist, String> {
-    let mut list: Vec<Playlist> = read_json(&playlists_path(&paths));
-    let playlist = list
-        .iter_mut()
-        .find(|playlist| playlist.id == id)
-        .ok_or("Playlist not found")?;
-    if let Some(value) = name.filter(|value| !value.trim().is_empty()) {
-        playlist.name = value.trim().into();
-    }
-    if let Some(value) = track_ids {
-        playlist.track_ids = value;
-    }
-    playlist.updated_at = now_iso();
-    let result = playlist.clone();
-    write_json(&playlists_path(&paths), &list)?;
-    Ok(result)
+    let paths = paths.inner().clone();
+    blocking(move || {
+        state::update(&playlists_path(&paths), |list: &mut Vec<Playlist>| {
+            let playlist = list
+                .iter_mut()
+                .find(|playlist| playlist.id == id)
+                .ok_or("Playlist not found")?;
+            if let Some(value) = name.filter(|value| !value.trim().is_empty()) {
+                playlist.name = value.trim().into();
+            }
+            if let Some(value) = track_ids {
+                playlist.track_ids = value;
+            }
+            if kind.is_some() {
+                playlist.kind = kind;
+            }
+            playlist.updated_at = now_iso();
+            Ok(playlist.clone())
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-fn delete_playlist(paths: State<LibraryPaths>, id: String) -> Result<Vec<Playlist>, String> {
-    let mut list: Vec<Playlist> = read_json(&playlists_path(&paths));
-    list.retain(|playlist| playlist.id != id);
-    write_json(&playlists_path(&paths), &list)?;
-    Ok(list)
+async fn delete_playlist(
+    paths: State<'_, LibraryPaths>,
+    id: String,
+) -> Result<Vec<Playlist>, String> {
+    let paths = paths.inner().clone();
+    blocking(move || {
+        state::update(&playlists_path(&paths), |list: &mut Vec<Playlist>| {
+            list.retain(|playlist| playlist.id != id);
+            Ok(list.clone())
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-fn player_prefs(paths: State<LibraryPaths>) -> PlayerPrefs {
-    read_json(&paths.state_directory.join("player.json"))
+async fn player_prefs(paths: State<'_, LibraryPaths>) -> Result<PlayerPrefs, String> {
+    let paths = paths.inner().clone();
+    blocking(move || state::load(&prefs_path(&paths))).await
 }
 
 #[tauri::command]
-fn save_player_prefs(
-    paths: State<LibraryPaths>,
+async fn save_player_prefs(
+    paths: State<'_, LibraryPaths>,
     prefs: PlayerPrefs,
 ) -> Result<PlayerPrefs, String> {
-    write_json(&paths.state_directory.join("player.json"), &prefs)?;
-    Ok(prefs)
-}
-
-fn decode_waveform(path: &Path, duration: f64) -> Result<Vec<f32>, String> {
-    const BINS: usize = 512;
-    let file = File::open(path).map_err(display_err)?;
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
-        hint.with_extension(extension);
-    }
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(display_err)?;
-    let mut format = probed.format;
-    let track = format
-        .default_track()
-        .ok_or_else(|| "Audio has no decodable track".to_owned())?;
-    let track_id = track.id;
-    let params = track.codec_params.clone();
-    let sample_rate = params.sample_rate.unwrap_or(44_100) as f64;
-    let estimated_frames = params
-        .n_frames
-        .unwrap_or_else(|| (duration.max(1.0) * sample_rate) as u64)
-        .max(1);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
-        .map_err(display_err)?;
-    let mut peaks = vec![0.0_f32; BINS];
-    let mut frame_index = 0_u64;
-
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::ResetRequired) => {
-                decoder.reset();
-                continue;
-            }
-            Err(SymphoniaError::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(error) => return Err(display_err(error)),
-        };
-        if packet.track_id() != track_id {
-            continue;
-        }
-        let decoded = match decoder.decode(&packet) {
-            Ok(decoded) => decoded,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(error) => return Err(display_err(error)),
-        };
-        let spec = *decoded.spec();
-        let channels = spec.channels.count().max(1);
-        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        buffer.copy_interleaved_ref(decoded);
-        for frame in buffer.samples().chunks(channels) {
-            let peak = frame
-                .iter()
-                .fold(0.0_f32, |value, sample| value.max(sample.abs()));
-            let bin = ((frame_index.saturating_mul(BINS as u64)) / estimated_frames)
-                .min(BINS as u64 - 1) as usize;
-            peaks[bin] = peaks[bin].max(peak);
-            frame_index = frame_index.saturating_add(1);
-        }
-    }
-    Ok(peaks)
+    let paths = paths.inner().clone();
+    blocking(move || {
+        state::update(&prefs_path(&paths), |current: &mut PlayerPrefs| {
+            *current = prefs.clone();
+            Ok(prefs)
+        })
+    })
+    .await
 }
 
 fn emit_zip_progress(app: Option<&AppHandle>, message: &str, progress: Option<f64>) {
@@ -1142,8 +1100,12 @@ fn playlist_zip_inner(
     }
     emit_zip_progress(app, "Collecting tracks…", Some(0.02));
     let mut tracks = Vec::with_capacity(track_ids.len());
+    let library: HashMap<String, DesktopTrack> = scan_tracks(paths)?
+        .into_iter()
+        .map(|track| (track.id.clone(), track))
+        .collect();
     for id in &track_ids {
-        let track = find_track(paths, id)?;
+        let track = library.get(id).cloned().ok_or("Track not found")?;
         if !Path::new(&track.media_path).is_file() {
             return Err(format!("Audio file missing: {}", track.file_name));
         }
@@ -1304,18 +1266,13 @@ fn import_playlist_zip_inner(
         }
     }
 
-    unhide_imported_basenames(paths, &imported_names)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
     emit_zip_progress(app, "Scanning library…", Some(0.92));
-    let scanned = scan_tracks(paths)?;
-    let mut track_ids = Vec::new();
-    for name in &imported_names {
-        if let Some(track) = scanned.iter().find(|t| &t.file_name == name) {
-            if !track_ids.contains(&track.id) {
-                track_ids.push(track.id.clone());
-            }
-        }
-    }
+    let files: Vec<PathBuf> = imported_names
+        .iter()
+        .map(|name| paths.music_directory.join(name))
+        .collect();
+    let track_ids = scan::adopt(paths, &files)?;
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     if track_ids.is_empty() {
         return Err("No supported audio files found in the zip.".into());
     }
@@ -1342,35 +1299,31 @@ async fn import_playlist_zip(
     .map_err(|e| e.to_string())?
 }
 
+/// Measured quality and loudness for one track, analyzing it now when needed.
 #[tauri::command]
-fn waveform(paths: State<LibraryPaths>, id: String) -> Result<Vec<f32>, String> {
-    let track = find_track(&paths, &id)?;
-    let metadata = fs::metadata(&track.media_path).map_err(display_err)?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    let cache_directory = paths.state_directory.join("waveforms");
-    // Include file size and mtime so replacing a watched file at the same path
-    // cannot reuse a stale waveform from the previous audio contents.
-    let cache_path = cache_directory.join(format!("{id}-{}-{modified}.json", metadata.len()));
-    if cache_path.is_file() {
-        let cached: Vec<f32> = read_json(&cache_path);
-        if !cached.is_empty() {
-            return Ok(cached);
-        }
-    }
-    let peaks = decode_waveform(Path::new(&track.media_path), track.duration)?;
-    fs::create_dir_all(cache_directory).map_err(display_err)?;
-    write_json(&cache_path, &peaks)?;
-    Ok(peaks)
+async fn track_analysis(
+    paths: State<'_, LibraryPaths>,
+    id: String,
+) -> Result<analysis::TrackAnalysis, String> {
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let track = find_track(&paths, &id)?;
+        analysis::analyze_and_store(&paths, &id, Path::new(&track.media_path))
+    })
+    .await
+    .map_err(display_err)?
+}
+
+/// Name of the default Windows playback device, for matching headphone corrections.
+#[tauri::command]
+async fn output_device() -> Result<Option<String>, String> {
+    blocking(|| Ok(device::default_output_name())).await
 }
 
 #[tauri::command]
-fn output_directory(paths: State<LibraryPaths>) -> String {
-    paths.output_directory.to_string_lossy().into_owned()
+async fn output_directory(paths: State<'_, LibraryPaths>) -> Result<String, String> {
+    fs::create_dir_all(&paths.output_directory).map_err(display_err)?;
+    Ok(paths.output_directory.to_string_lossy().into_owned())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1405,20 +1358,19 @@ pub fn run() {
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
             }
             allow_library_scope(app.handle(), &paths)?;
+            analysis::spawn_worker(app.handle().clone(), paths.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             health,
             tracks,
             library_meta,
-            update_track,
-            remove_track,
+            update_tracks,
+            remove_tracks,
             clear_library,
             import_paths,
-            import_audio_bytes,
-            open_audio_files,
+            open_external,
             take_pending_open,
-            import_folder,
             add_watch_folder,
             remove_watch_folder,
             playlists,
@@ -1427,7 +1379,15 @@ pub fn run() {
             delete_playlist,
             player_prefs,
             save_player_prefs,
-            waveform,
+            output_device,
+            restore_hidden,
+            track_analysis,
+            covers::search_covers,
+            covers::fetch_cover_image,
+            covers::current_cover,
+            covers::read_image_file,
+            covers::set_track_cover,
+            covers::reset_track_cover,
             export_playlist_zip,
             import_playlist_zip,
             backup::export_library_backup,
@@ -1435,11 +1395,13 @@ pub fn run() {
             backup::cancel_library_backup,
             backup::export_library_list,
             output_directory,
+            exports::write_export_chunk,
+            exports::finish_export,
+            exports::discard_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Prismatic");
 }
-
 #[cfg(test)]
 mod deletion_tests {
     use super::ensure_managed_path;
@@ -1516,8 +1478,7 @@ mod tests {
             root.join("album").to_string_lossy().into_owned(),
             root.join("loose.wav").to_string_lossy().into_owned(),
             notes.to_string_lossy().into_owned(),
-            root.join("missing.mp3").to_string_lossy().into_owned(),
-        ]);
+        ], 3);
         let names: Vec<_> = found
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())

@@ -1,9 +1,11 @@
-import {FolderOpen, Heart, ListEnd, ListPlus, ListStart, Play, Trash2} from "lucide-react";
+import {Album, FolderOpen, Heart, ImageDown, ListEnd, ListPlus, ListStart, PencilLine, Play, Trash2, UserRound} from "lucide-react";
+import {splitCredit} from "../lib/artists";
+import {useTrackActions, type TrackMenuOptions} from "../lib/trackActions";
 import {useEffect, useLayoutEffect, useRef, useState} from "react";
 import {createPortal} from "react-dom";
 import type {Playlist, Track} from "../types";
 
-export type ContextMenuState = {x: number; y: number; ids: string[]; openPlaylists?: boolean};
+export type ContextMenuState = {x: number; y: number; ids: string[]} & TrackMenuOptions;
 
 type Props = {
   menu: ContextMenuState;
@@ -12,6 +14,7 @@ type Props = {
   favoriteIds: Set<string>;
   canReveal: boolean;
   onClose: () => void;
+  /** Used when the menu was not opened from a list. */
   onPlay: (id: string) => void;
   onPlayNext: (ids: string[]) => void;
   onAddToQueue: (ids: string[]) => void;
@@ -27,12 +30,16 @@ const EDGE = 8;
 export function TrackContextMenu(props: Props) {
   const {menu, tracksById, playlists, favoriteIds, canReveal, onClose} = props;
   const root = useRef<HTMLDivElement>(null);
-  const [showPlaylists, setShowPlaylists] = useState(Boolean(menu.openPlaylists));
+  const [showPlaylists, setShowPlaylists] = useState(Boolean(menu.playlists));
   const [position, setPosition] = useState({left: menu.x, top: menu.y});
   const ids = menu.ids;
   const single = ids.length === 1 ? tracksById.get(ids[0]) : undefined;
   const allFavorite = ids.every((id) => favoriteIds.has(id));
   const countLabel = ids.length > 1 ? ` (${ids.length})` : "";
+  const actions = useTrackActions();
+  // Songs opened from outside are not part of the library.
+  const inLibrary = ids.every((id) => !tracksById.get(id)?.external);
+  const artist = single ? splitCredit(single.artist)[0] : undefined;
 
   // Keep the menu inside the window; flip above/left when it would overflow.
   useLayoutEffect(() => {
@@ -83,10 +90,12 @@ export function TrackContextMenu(props: Props) {
   return createPortal(
     <div ref={root} className="context-menu" role="menu" style={position} onContextMenu={(event) => event.preventDefault()}>
       {single ? (
-        <button type="button" role="menuitem" onClick={run(() => props.onPlay(single.id))}><Play size={13} />Play</button>
+        <button type="button" role="menuitem" onClick={run(() => (menu.play ? menu.play() : props.onPlay(single.id)))}><Play size={13} />Play</button>
       ) : null}
       <button type="button" role="menuitem" onClick={run(() => props.onPlayNext(ids))}><ListStart size={13} />Play next{countLabel}</button>
       <button type="button" role="menuitem" onClick={run(() => props.onAddToQueue(ids))}><ListEnd size={13} />Add to queue{countLabel}</button>
+      {inLibrary ? (
+        <>
       <button type="button" role="menuitem" onClick={run(() => props.onToggleFavorite(ids))}>
         <Heart size={13} fill={allFavorite ? "currentColor" : "none"} />
         {allFavorite ? `Remove from favorites${countLabel}` : `Add to favorites${countLabel}`}
@@ -104,11 +113,32 @@ export function TrackContextMenu(props: Props) {
           ))}
         </div>
       ) : null}
+      {actions ? (
+        <>
+          <div className="context-separator" role="separator" />
+          <button type="button" role="menuitem" onClick={run(() => actions.editDetails(ids))}><PencilLine size={13} />Edit details…{countLabel}</button>
+          {single && actions.canEditCovers ? (
+            <button type="button" role="menuitem" onClick={run(() => actions.editCover(single, "search"))}><ImageDown size={13} />Change cover…</button>
+          ) : null}
+          {single && artist ? (
+            <button type="button" role="menuitem" onClick={run(() => actions.openCollection("artist", artist))}><UserRound size={13} />Show artist</button>
+          ) : null}
+          {single?.album ? (
+            <button type="button" role="menuitem" onClick={run(() => actions.openCollection("album", single.album))}><Album size={13} />Show album</button>
+          ) : null}
+        </>
+      ) : null}
+        </>
+      ) : null}
       {single && canReveal ? (
         <button type="button" role="menuitem" onClick={run(() => props.onReveal(single))}><FolderOpen size={13} />Show in folder</button>
       ) : null}
-      <div className="context-separator" role="separator" />
-      <button type="button" role="menuitem" className="danger" onClick={run(() => props.onRemove(ids))}><Trash2 size={13} />Remove from library{countLabel}</button>
+      {inLibrary ? (
+        <>
+          <div className="context-separator" role="separator" />
+          <button type="button" role="menuitem" className="danger" onClick={run(() => props.onRemove(ids))}><Trash2 size={13} />Remove from library…{countLabel}</button>
+        </>
+      ) : null}
     </div>,
     document.body,
   );

@@ -1,7 +1,33 @@
 import {convertFileSrc, invoke} from "@tauri-apps/api/core";
 import {open} from "@tauri-apps/plugin-dialog";
-import {openPath} from "@tauri-apps/plugin-opener";
-import type {Playlist, PlayerPrefs, RenderSettings, Track, WatchFolder} from "./types";
+import {openPath, revealItemInDir} from "@tauri-apps/plugin-opener";
+import type {Playlist, PlayerPrefs, Track, TrackEdit, TrackQuality, WatchFolder} from "./types";
+
+/** One artwork search result. Load both URLs through fetchCoverImage. */
+export type CoverCandidate = {
+  source: string;
+  title: string;
+  artist: string;
+  album: string;
+  thumbnailUrl: string;
+  url: string;
+  size: number;
+  score: number;
+};
+
+/** Desktop-only artwork and analysis features. */
+export interface ArtworkBackend {
+  searchCovers(title: string, artist: string, query?: string): Promise<CoverCandidate[]>;
+  /** Artwork or thumbnail as a data URL. */
+  fetchCoverImage(url: string): Promise<string>;
+  /** Current artwork of the track as a data URL, or null. */
+  currentCover(id: string): Promise<string | null>;
+  /** Ask the user for an image file; resolves to a data URL, or null when cancelled. */
+  pickImageFile(): Promise<string | null>;
+  setTrackCover(id: string, imageDataUrl: string): Promise<Track>;
+  resetTrackCover(id: string): Promise<Track>;
+  trackAnalysis(id: string): Promise<TrackQuality>;
+}
 
 export type HealthInfo = {
   ok: boolean;
@@ -26,7 +52,31 @@ export type LibraryMeta = {
   clientExport?: boolean;
   sharedLibrary?: boolean;
   offlineOnly?: boolean;
+  /** Problems found while reading the stored library, each reported once. */
+  notices?: string[];
 };
+
+export type UpdateResult = {tracks: Track[]; failed: string[]};
+export type RemoveResult = {tracks: Track[]; removed: string[]; failed: string[]};
+export type ImportResult = {
+  tracks: Track[];
+  /** Library ids of the chosen files, including those that were already present. */
+  ids: string[];
+  added: number;
+  duplicates: number;
+  failed: string[];
+};
+export type PlaylistPatch = {name?: string; trackIds?: string[]; kind?: Playlist["kind"]};
+
+/** Desktop only: write an exported video straight into the output folder. */
+export interface ExportBackend {
+  /** Append a block; `first` starts the file and `offset` overwrites earlier bytes. */
+  write(session: string, chunk: Uint8Array, options?: {first?: boolean; offset?: number}): Promise<void>;
+  /** Full path of the finished file. */
+  finish(session: string, fileName: string): Promise<string>;
+  /** Delete what a cancelled or failed export has written. */
+  discard(session: string): Promise<void>;
+}
 
 export type PlayerPrefsDto = PlayerPrefs;
 
@@ -44,26 +94,35 @@ export interface PlatformBackend {
   health(): Promise<HealthInfo>;
   tracks(): Promise<Track[]>;
   libraryMeta(): Promise<LibraryMeta>;
-  updateTrack(id: string, update: {title: string; artist: string}): Promise<Track>;
-  removeTrack(id: string, options?: {deleteFile?: boolean}): Promise<Track[]>;
+  updateTracks(ids: string[], edit: TrackEdit, writeFiles?: boolean): Promise<UpdateResult>;
+  removeTracks(ids: string[]): Promise<RemoveResult>;
+  /** Undo for removed songs whose files stay in a watched folder. */
+  restoreHidden?(ids: string[]): Promise<Track[]>;
   clearLibrary(): Promise<LibraryClearResult>;
-  importAudio(files?: FileList | File[]): Promise<{tracks: Track[]; imported: string[]; skipped: number} | Track[]>;
-  importFolder(folderPath: string, maxDepth?: number): Promise<{tracks: Track[]; imported: string[]; skipped: number; musicDirectory: string}>;
+  /** Import files; on desktop without arguments the user picks them. Null when cancelled. */
+  importAudio(files?: FileList | File[]): Promise<ImportResult | null>;
+  importFolder(folderPath: string, maxDepth?: number): Promise<ImportResult>;
   watchFolders(): Promise<WatchFolder[]>;
   addWatchFolder(folderPath: string): Promise<WatchFolder[]>;
   removeWatchFolder(id: string): Promise<WatchFolder[]>;
   browseWatchFolder(): Promise<{path: string | null; cancelled?: boolean}>;
-  startRender(trackId: string, settings: Pick<RenderSettings, "resolution" | "audioBitrate">): Promise<unknown>;
   openOutput(): Promise<unknown>;
   playerPrefs(): Promise<PlayerPrefsDto>;
   savePlayerPrefs(prefs: PlayerPrefsDto): Promise<PlayerPrefsDto>;
   playlists(): Promise<Playlist[]>;
-  createPlaylist(body: {name: string; trackIds?: string[]}): Promise<Playlist>;
-  updatePlaylist(id: string, body: {name?: string; trackIds?: string[]}): Promise<Playlist>;
+  createPlaylist(body: PlaylistPatch & {name: string}): Promise<Playlist>;
+  updatePlaylist(id: string, body: PlaylistPatch): Promise<Playlist>;
   deletePlaylist(id: string): Promise<Playlist[]>;
-  waveform(id: string): Promise<number[]>;
-  /** Desktop only: import files or folders and report the track ids they became. */
-  openAudioFiles?(paths: string[]): Promise<{tracks: Track[]; ids: string[]}>;
+  /** Desktop only: copy files or folders into the library. */
+  importPaths?(paths: string[], maxDepth?: number): Promise<ImportResult>;
+  /** Desktop only: make files playable without copying them into the library. */
+  openExternal?(paths: string[]): Promise<Track[]>;
+  /** Desktop only: name of the current playback device. */
+  outputDevice?(): Promise<string | null>;
+  reveal?(path: string): Promise<void>;
+  exports?: ExportBackend;
+  /** Desktop only: artwork search/editing and measured quality. */
+  artwork?: ArtworkBackend;
 }
 
 
@@ -90,30 +149,47 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+type ServerImport = {tracks: Track[]; imported: string[]; skipped: number};
+
+function importResult({tracks, imported, skipped}: ServerImport): ImportResult {
+  const names = new Set(imported);
+  return {
+    tracks,
+    ids: tracks.filter((track) => names.has(track.fileName) || names.has(track.relativePath)).map((track) => track.id),
+    added: imported.length,
+    duplicates: skipped,
+    failed: [],
+  };
+}
+
 class WebBackend implements PlatformBackend {
   readonly kind = "web" as const;
   health = () => json<HealthInfo>("/api/health");
   tracks = () => json<Track[]>("/api/tracks");
   libraryMeta = () => json<LibraryMeta>("/api/library/meta");
-  updateTrack = (id: string, update: {title: string; artist: string}) => json<Track>(`/api/tracks/${id}`, {
+  updateTracks = (ids: string[], edit: TrackEdit) => json<UpdateResult>("/api/tracks", {
     method: "PATCH",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(update),
+    body: JSON.stringify({ids, ...edit}),
   });
-  removeTrack = (id: string, options: {deleteFile?: boolean} = {}) =>
-    json<Track[]>(`/api/tracks/${encodeURIComponent(id)}?deleteFile=${options.deleteFile ? "1" : "0"}`, {method: "DELETE"});
+  removeTracks = (ids: string[]) => json<RemoveResult>("/api/tracks", {
+    method: "DELETE",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ids}),
+  });
   clearLibrary = () => json<LibraryClearResult>("/api/library", {method: "DELETE"});
-  importAudio = (files: FileList | File[] = []) => {
+  async importAudio(files: FileList | File[] = []) {
+    if (!files.length) return null;
     const form = new FormData();
     Array.from(files).forEach((file) => form.append("audio", file));
-    return json<{tracks: Track[]; imported: string[]; skipped: number} | Track[]>("/api/import", {method: "POST", body: form});
-  };
-  importFolder = (folderPath: string, maxDepth = 0) =>
-    json<{tracks: Track[]; imported: string[]; skipped: number; musicDirectory: string}>("/api/import-folder", {
+    return importResult(await json<ServerImport>("/api/import", {method: "POST", body: form}));
+  }
+  importFolder = async (folderPath: string, maxDepth = 0) =>
+    importResult(await json<ServerImport>("/api/import-folder", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({path: folderPath, maxDepth}),
-    });
+    }));
   watchFolders = () => json<WatchFolder[]>("/api/watch-folders");
   addWatchFolder = (folderPath: string) => json<WatchFolder[]>("/api/watch-folders", {
     method: "POST",
@@ -122,11 +198,6 @@ class WebBackend implements PlatformBackend {
   });
   removeWatchFolder = (id: string) => json<WatchFolder[]>(`/api/watch-folders/${encodeURIComponent(id)}`, {method: "DELETE"});
   browseWatchFolder = () => json<{path: string | null; cancelled?: boolean}>("/api/watch-folders/browse", {method: "POST"});
-  startRender = (trackId: string, settings: Pick<RenderSettings, "resolution" | "audioBitrate">) => json("/api/render", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({trackId, ...settings}),
-  });
   openOutput = () => fetch("/api/open-output", {method: "POST"});
   playerPrefs = () => json<PlayerPrefsDto>("/api/player-prefs");
   savePlayerPrefs = (prefs: PlayerPrefsDto) => json<PlayerPrefsDto>("/api/player-prefs", {
@@ -135,22 +206,17 @@ class WebBackend implements PlatformBackend {
     body: JSON.stringify(prefs),
   });
   playlists = () => json<Playlist[]>("/api/playlists");
-  createPlaylist = (body: {name: string; trackIds?: string[]}) => json<Playlist>("/api/playlists", {
+  createPlaylist = (body: PlaylistPatch & {name: string}) => json<Playlist>("/api/playlists", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body),
   });
-  updatePlaylist = (id: string, body: {name?: string; trackIds?: string[]}) => json<Playlist>(`/api/playlists/${encodeURIComponent(id)}`, {
+  updatePlaylist = (id: string, body: PlaylistPatch) => json<Playlist>(`/api/playlists/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(body),
   });
   deletePlaylist = (id: string) => json<Playlist[]>(`/api/playlists/${encodeURIComponent(id)}`, {method: "DELETE"});
-  async waveform(id: string) {
-    const response = await fetch(`/api/tracks/${encodeURIComponent(id)}/waveform`);
-    if (!response.ok) return [];
-    return response.json() as Promise<number[]>;
-  }
 }
 
 type DesktopTrack = Omit<Track, "mediaUrl" | "coverUrl"> & {
@@ -171,35 +237,71 @@ function mapDesktopTrack(track: DesktopTrack): Track {
   };
 }
 
+type WithDesktopTracks<T> = Omit<T, "tracks"> & {tracks: DesktopTrack[]};
+
+const mapTracks = <T extends {tracks: DesktopTrack[]}>(result: T) => ({...result, tracks: result.tracks.map(mapDesktopTrack)});
+
+const imageFilters = [{name: "Images", extensions: ["jpg", "jpeg", "png", "webp"]}];
+
+const tauriArtwork: ArtworkBackend = {
+  searchCovers: (title, artist, query) => invoke<CoverCandidate[]>("search_covers", {title, artist, query: query ?? null}),
+  fetchCoverImage: (url) => invoke<string>("fetch_cover_image", {url}),
+  currentCover: (id) => invoke<string | null>("current_cover", {id}),
+  async pickImageFile() {
+    const selection = await open({multiple: false, directory: false, filters: imageFilters});
+    if (!selection) return null;
+    return invoke<string>("read_image_file", {path: String(selection)});
+  },
+  setTrackCover: async (id, image) => mapDesktopTrack(await invoke<DesktopTrack>("set_track_cover", {id, image})),
+  resetTrackCover: async (id) => mapDesktopTrack(await invoke<DesktopTrack>("reset_track_cover", {id})),
+  trackAnalysis: (id) => invoke<TrackQuality>("track_analysis", {id}),
+};
+
 class TauriBackend implements PlatformBackend {
   readonly kind = "tauri" as const;
+  readonly artwork = tauriArtwork;
   health = () => invoke<HealthInfo>("health");
   async tracks() {
     return (await invoke<DesktopTrack[]>("tracks")).map(mapDesktopTrack);
   }
   libraryMeta = () => invoke<LibraryMeta>("library_meta");
-  async updateTrack(id: string, update: {title: string; artist: string}) {
-    return mapDesktopTrack(await invoke<DesktopTrack>("update_track", {id, ...update}));
+  async updateTracks(ids: string[], edit: TrackEdit, writeFiles = false) {
+    return mapTracks(await invoke<WithDesktopTracks<UpdateResult>>("update_tracks", {ids, edit, writeFiles}));
   }
-  async removeTrack(id: string, options: {deleteFile?: boolean} = {}) {
-    return (await invoke<DesktopTrack[]>("remove_track", {id, deleteFile: Boolean(options.deleteFile)})).map(mapDesktopTrack);
+  async removeTracks(ids: string[]) {
+    return mapTracks(await invoke<WithDesktopTracks<RemoveResult>>("remove_tracks", {ids}));
+  }
+  async restoreHidden(ids: string[]) {
+    return (await invoke<DesktopTrack[]>("restore_hidden", {ids})).map(mapDesktopTrack);
   }
   async clearLibrary() {
-    const result = await invoke<Omit<LibraryClearResult, "tracks"> & {tracks: DesktopTrack[]}>("clear_library");
-    return {...result, tracks: result.tracks.map(mapDesktopTrack)};
+    return mapTracks(await invoke<WithDesktopTracks<LibraryClearResult>>("clear_library"));
   }
   async importAudio() {
     const selection = await open({multiple: true, directory: false, filters: audioFilters});
-    if (!selection) return {tracks: await this.tracks(), imported: [], skipped: 0};
-    const files = Array.isArray(selection) ? selection : [selection];
-    const tracks = (await invoke<DesktopTrack[]>("import_paths", {files})).map(mapDesktopTrack);
-    return {tracks, imported: files, skipped: 0};
+    if (!selection) return null;
+    return this.importPaths(Array.isArray(selection) ? selection : [selection]);
   }
-  async importFolder(folderPath: string, maxDepth = 0) {
-    const tracks = (await invoke<DesktopTrack[]>("import_folder", {folderPath, maxDepth})).map(mapDesktopTrack);
-    const meta = await this.libraryMeta();
-    return {tracks, imported: [], skipped: 0, musicDirectory: meta.musicDirectory};
+  importFolder = (folderPath: string, maxDepth = 0) => this.importPaths([folderPath], maxDepth);
+  async importPaths(files: string[], depth?: number) {
+    return mapTracks(await invoke<WithDesktopTracks<ImportResult>>("import_paths", {files, depth: depth ?? null}));
   }
+  async openExternal(files: string[]) {
+    return (await invoke<DesktopTrack[]>("open_external", {files})).map(mapDesktopTrack);
+  }
+  outputDevice = () => invoke<string | null>("output_device");
+  reveal = (path: string) => revealItemInDir(path);
+  readonly exports: ExportBackend = {
+    write: (session, chunk, {first, offset} = {}) => invoke<void>("write_export_chunk", chunk, {
+      headers: {
+        "x-session": session,
+        ...(first ? {"x-first": "1"} : {}),
+        ...(offset === undefined ? {} : {"x-offset": String(offset)}),
+      },
+    }),
+    finish: (session, fileName) => invoke<string>("finish_export", {session, fileName}),
+    discard: (session) => invoke<void>("discard_export", {session}),
+  };
   async watchFolders() {
     return (await this.libraryMeta()).watchFolders;
   }
@@ -209,25 +311,19 @@ class TauriBackend implements PlatformBackend {
     const selection = await open({multiple: false, directory: true});
     return selection ? {path: String(selection)} : {path: null, cancelled: true};
   }
-  startRender = async () => ({clientExport: true});
   async openOutput() {
     return openPath(await invoke<string>("output_directory"));
   }
   playerPrefs = () => invoke<PlayerPrefsDto>("player_prefs");
   savePlayerPrefs = (prefs: PlayerPrefsDto) => invoke<PlayerPrefsDto>("save_player_prefs", {prefs});
   playlists = () => invoke<Playlist[]>("playlists");
-  createPlaylist = (body: {name: string; trackIds?: string[]}) =>
-    invoke<Playlist>("create_playlist", {name: body.name, trackIds: body.trackIds || []});
-  updatePlaylist = (id: string, body: {name?: string; trackIds?: string[]}) =>
-    invoke<Playlist>("update_playlist", {id, name: body.name, trackIds: body.trackIds});
+  createPlaylist = (body: PlaylistPatch & {name: string}) =>
+    invoke<Playlist>("create_playlist", {...body, trackIds: body.trackIds ?? []});
+  updatePlaylist = (id: string, body: PlaylistPatch) => invoke<Playlist>("update_playlist", {id, ...body});
   deletePlaylist = (id: string) => invoke<Playlist[]>("delete_playlist", {id});
-  waveform = (id: string) => invoke<number[]>("waveform", {id});
-  async openAudioFiles(paths: string[]) {
-    const result = await invoke<{tracks: DesktopTrack[]; ids: string[]}>("open_audio_files", {files: paths});
-    return {tracks: result.tracks.map(mapDesktopTrack), ids: result.ids};
-  }
 }
 
-
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const removalDestination = !isTauri ? "the removed folder" :
+  /Windows/i.test(navigator.userAgent) ? "the Recycle Bin" : "the hidden .prismatic-trash folder beside each file";
 export const api: PlatformBackend = isTauri ? new TauriBackend() : new WebBackend();

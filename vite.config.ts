@@ -14,6 +14,7 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   server: {
-    hmr: {port: 4100},
+    watch: {ignored: ["**/src-tauri/target/**", "**/.cache/**", "**/dist-server/**"]},
+    hmr: {port: Number(process.env.PORT || 4100)},
   },
 });

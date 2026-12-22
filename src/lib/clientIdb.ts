@@ -13,7 +13,6 @@ export type StoredTrackMeta = {
   album: string;
   duration: number;
   format: string;
-  waveform: number[];
   bitrate?: number | null;
 };
 
@@ -82,7 +81,6 @@ function openDb(): Promise<IDBDatabase> {
             album: row.album,
             duration: row.duration,
             format: row.format,
-            waveform: row.waveform || [],
           } satisfies StoredTrackMeta);
           audio.put({
             id: row.id,
@@ -132,7 +130,6 @@ export async function idbPutTrack(record: StoredClientTrack) {
       duration: record.duration,
       format: record.format,
       bitrate: record.bitrate ?? null,
-      waveform: record.waveform || [],
     } satisfies StoredTrackMeta);
     transaction.objectStore(AUDIO_STORE).put({
       id: record.id,

@@ -1,4 +1,4 @@
-import type {Track} from "../types";
+import type {Track, TrackEdit} from "../types";
 import {
   idbDeleteTrack,
   idbClearTracks,
@@ -19,29 +19,19 @@ function baseName(fileName: string) {
   return fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() || "Untitled";
 }
 
-async function decodeDurationAndWaveform(file: Blob): Promise<{duration: number; waveform: number[]}> {
-  const context = new AudioContext();
-  try {
-    const buffer = await file.arrayBuffer();
-    const audio = await context.decodeAudioData(buffer.slice(0));
-    const duration = audio.duration || 0;
-    const channel = audio.getChannelData(0);
-    const buckets = 240;
-    const block = Math.max(1, Math.floor(channel.length / buckets));
-    const waveform: number[] = [];
-    for (let i = 0; i < buckets; i += 1) {
-      const start = i * block;
-      let peak = 0;
-      for (let j = 0; j < block && start + j < channel.length; j += 1) {
-        const v = Math.abs(channel[start + j]);
-        if (v > peak) peak = v;
-      }
-      waveform.push(Math.min(1, peak * 1.6));
-    }
-    return {duration, waveform};
-  } finally {
-    await context.close().catch(() => undefined);
-  }
+/** Length from the container; decoding the whole song would freeze the page. */
+function readDuration(url: string): Promise<number> {
+  return new Promise((resolve) => {
+    const probe = new Audio();
+    const finish = () => {
+      resolve(Number.isFinite(probe.duration) ? probe.duration : 0);
+      probe.removeAttribute("src");
+    };
+    probe.preload = "metadata";
+    probe.onloadedmetadata = finish;
+    probe.onerror = finish;
+    probe.src = url;
+  });
 }
 
 async function tryCoverBlob(file: File): Promise<{url: string; buffer?: ArrayBuffer; type?: string}> {
@@ -63,7 +53,6 @@ async function tryCoverBlob(file: File): Promise<{url: string; buffer?: ArrayBuf
 
 export type ClientTrackExtras = {
   file?: File;
-  waveform: number[];
   objectUrls: string[];
 };
 
@@ -86,10 +75,6 @@ export class ClientLibrary {
     return this.extras.get(id);
   }
 
-  waveform(id: string) {
-    return this.extras.get(id)?.waveform || [];
-  }
-
   /** Restore tracks from IndexedDB (cloud offline). */
   async hydrate() {
     if (this.hydrated) return this.list();
@@ -107,7 +92,6 @@ export class ClientLibrary {
           folder: "Browser",
           mediaUrl: `client-audio:${row.id}`,
           coverUrl: "/music-note.svg",
-          waveformUrl: `client-waveform:${row.id}`,
           title: row.title,
           artist: row.artist,
           album: row.album,
@@ -117,7 +101,7 @@ export class ClientLibrary {
           clientOnly: true,
         };
         this.tracks.push(track);
-        this.extras.set(row.id, {waveform: row.waveform || [], objectUrls: []});
+        this.extras.set(row.id, {objectUrls: []});
       }
     } catch (error) {
       console.warn("Client library hydrate failed", error);
@@ -198,7 +182,6 @@ export class ClientLibrary {
         duration: track.duration,
         format: track.format,
         bitrate: track.bitrate,
-        waveform: extras.waveform,
         audio,
         audioType: file.type || "audio/mpeg",
         cover,
@@ -211,7 +194,7 @@ export class ClientLibrary {
     }
   }
 
-  async importFiles(files: FileList | File[]): Promise<{tracks: Track[]; imported: string[]; skipped: number}> {
+  async importFiles(files: FileList | File[]): Promise<{tracks: Track[]; ids: string[]; added: number; duplicates: number; failed: string[]}> {
     const list = Array.from(files).filter((file) => AUDIO_EXT.test(file.name) || file.type.startsWith("audio/"));
     if (!list.length) throw new Error("No supported audio files selected");
 
@@ -229,7 +212,6 @@ export class ClientLibrary {
         }
       }
 
-      const {duration, waveform} = await decodeDurationAndWaveform(file);
       const mediaUrl = URL.createObjectURL(file);
       const cover = await tryCoverBlob(file);
       const objectUrls = cover.url.startsWith("blob:") ? [mediaUrl, cover.url] : [mediaUrl];
@@ -237,18 +219,21 @@ export class ClientLibrary {
       let artist = "Unknown Artist";
       let album = "";
       let bitrate: number | null = null;
+      let duration = 0;
       try {
         const {parseBlob} = await import("music-metadata");
         const meta = await parseBlob(file);
         title = meta.common.title || title;
         artist = meta.common.artist || artist;
         album = meta.common.album || "";
+        duration = meta.format.duration || 0;
         if (meta.format.bitrate && Number.isFinite(meta.format.bitrate)) {
           bitrate = Math.round(meta.format.bitrate);
         }
       } catch {
         // Filename fallback is fine.
       }
+      if (!duration) duration = await readDuration(mediaUrl);
       const id = `local-${randomId()}`;
       const track: Track = {
         id,
@@ -258,7 +243,6 @@ export class ClientLibrary {
         folder: "Browser",
         mediaUrl,
         coverUrl: cover.url,
-        waveformUrl: `client-waveform:${id}`,
         title,
         artist,
         album,
@@ -268,18 +252,19 @@ export class ClientLibrary {
         clientOnly: true,
       };
       this.tracks.push(track);
-      this.extras.set(id, {file, waveform, objectUrls});
+      this.extras.set(id, {file, objectUrls});
       this.queuePersist(id);
-      imported.push(file.name);
+      imported.push(id);
     }
-    return {tracks: this.list(), imported, skipped};
+    return {tracks: this.list(), ids: imported, added: imported.length, duplicates: skipped, failed: []};
   }
 
-  update(id: string, update: {title: string; artist: string}) {
+  update(id: string, edit: TrackEdit) {
     const track = this.tracks.find((item) => item.id === id);
     if (!track) return null;
-    track.title = update.title.trim() || track.title;
-    track.artist = update.artist.trim() || track.artist;
+    track.title = edit.title?.trim() || track.title;
+    track.artist = edit.artist?.trim() || track.artist;
+    track.album = edit.album?.trim() ?? track.album;
     this.queuePersist(id);
     return {...track};
   }

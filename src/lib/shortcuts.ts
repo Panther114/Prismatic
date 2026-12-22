@@ -1,7 +1,7 @@
 export type ShortcutAction =
   | "playPause" | "next" | "prev" | "seekBack" | "seekForward" | "seekBackLong" | "seekForwardLong"
   | "volumeUp" | "volumeDown" | "mute" | "shuffle" | "repeat" | "speedDown" | "speedUp"
-  | "queue" | "search" | "import" | "help" | "library" | "playlists" | "studio" | "nowPlaying";
+  | "enhancer" | "compare" | "queue" | "search" | "import" | "help" | "library" | "playlists" | "studio" | "nowPlaying" | "sound" | "settings";
 
 export type ShortcutDef = {action: ShortcutAction; keys: string; label: string; group: string};
 
@@ -19,14 +19,18 @@ export const SHORTCUTS: ShortcutDef[] = [
   {action: "volumeUp", keys: "↑", label: "Volume up", group: "Sound"},
   {action: "volumeDown", keys: "↓", label: "Volume down", group: "Sound"},
   {action: "mute", keys: "M", label: "Mute", group: "Sound"},
+  {action: "enhancer", keys: "E", label: "Sound enhancer on / off", group: "Sound"},
+  {action: "compare", keys: "Hold C", label: "Compare with the original", group: "Sound"},
   {action: "shuffle", keys: "S", label: "Toggle shuffle", group: "Sound"},
   {action: "repeat", keys: "R", label: "Cycle repeat", group: "Sound"},
   {action: "search", keys: "/", label: "Search library", group: "Navigate"},
   {action: "queue", keys: "Q", label: "Show queue", group: "Navigate"},
-  {action: "nowPlaying", keys: "Alt + 4", label: "Now playing", group: "Navigate"},
   {action: "library", keys: "Alt + 1", label: "Library", group: "Navigate"},
   {action: "playlists", keys: "Alt + 2", label: "Playlists", group: "Navigate"},
   {action: "studio", keys: "Alt + 3", label: "Studio", group: "Navigate"},
+  {action: "nowPlaying", keys: "Alt + 4", label: "Now playing", group: "Navigate"},
+  {action: "sound", keys: "Alt + 5", label: "Sound", group: "Navigate"},
+  {action: "settings", keys: "Alt + 6", label: "Settings", group: "Navigate"},
   {action: "import", keys: "Ctrl + O", label: "Import files", group: "Navigate"},
   {action: "help", keys: "?", label: "Keyboard shortcuts", group: "Navigate"},
 ];
@@ -42,6 +46,8 @@ export function resolveShortcut(event: KeyLike): ShortcutAction | null {
     if (key === "2") return "playlists";
     if (key === "3") return "studio";
     if (key === "4") return "nowPlaying";
+    if (key === "5") return "sound";
+    if (key === "6") return "settings";
     return null;
   }
   if (mod) {
@@ -60,6 +66,8 @@ export function resolveShortcut(event: KeyLike): ShortcutAction | null {
     case "m": return "mute";
     case "s": return "shuffle";
     case "r": return "repeat";
+    case "e": return "enhancer";
+    case "c": return "compare";
     case "q": return "queue";
     case "[": return "speedDown";
     case "]": return "speedUp";

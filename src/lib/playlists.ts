@@ -1,5 +1,5 @@
 import type {Playlist} from "../types";
-import {api} from "../api";
+import {api, type PlaylistPatch} from "../api";
 
 const STORAGE_KEY = "prismatic.playlists";
 
@@ -7,15 +7,11 @@ function randomId() {
   return globalThis.crypto?.randomUUID?.().slice(0, 10) || `pl${Date.now().toString(36)}`;
 }
 
-function nowIso() {
-  return new Date().toISOString();
-}
+const nowIso = () => new Date().toISOString();
 
 function readLocal(): Playlist[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as Playlist[];
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]") as Playlist[];
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((p) => p && typeof p.id === "string" && typeof p.name === "string" && Array.isArray(p.trackIds));
   } catch {
@@ -27,13 +23,20 @@ function writeLocal(list: Playlist[]) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
   } catch {
-    // ignore
+    // Quota or private mode: the lists stay in memory.
   }
 }
 
+/**
+ * Playlists live on disk in local mode and in the browser in cloud mode. In
+ * local mode a failed write is reported, never redirected to the browser,
+ * where it would be lost. Changes run one after another, and each reads the
+ * list as the previous change left it.
+ */
 export class PlaylistStore {
   private mode: "local" | "cloud" = "cloud";
   private cache: Playlist[] = [];
+  private pending: Promise<unknown> = Promise.resolve();
 
   setMode(mode: "local" | "cloud") {
     this.mode = mode;
@@ -47,131 +50,98 @@ export class PlaylistStore {
     return this.cache.find((p) => p.id === id) || null;
   }
 
-  /**
-   * Local/desktop: disk is source of truth (Music/Prismatic/.prismatic/playlists.json).
-   * One-time: migrate any browser localStorage playlists onto disk if disk is empty.
-   */
-  async load() {
-    if (this.mode === "local") {
-      try {
-        let disk = await api.playlists();
-        const browser = readLocal();
-        if (disk.length === 0 && browser.length > 0) {
-          for (const pl of browser) {
-            try {
-              await api.createPlaylist({name: pl.name, trackIds: pl.trackIds});
-            } catch {
-              // ignore individual failures
-            }
-          }
-          disk = await api.playlists();
-          // Clear origin-local copy so we don't re-migrate forever
-          writeLocal([]);
-        }
-        this.cache = disk;
+  private serial<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.pending.then(run, run);
+    this.pending = result.catch(() => undefined);
+    return result;
+  }
+
+  load() {
+    return this.serial(async () => {
+      if (this.mode === "cloud") {
+        this.cache = readLocal();
         return this.list();
-      } catch {
-        // Fall through to localStorage only if API is down
       }
-    }
-    this.cache = readLocal();
-    return this.list();
+      let disk = await api.playlists();
+      const browser = readLocal();
+      if (!disk.length && browser.length) {
+        // One-time move of playlists made in the browser before disk storage existed.
+        for (const {name, trackIds, kind} of browser) await api.createPlaylist({name, trackIds, kind});
+        disk = await api.playlists();
+        writeLocal([]);
+      }
+      this.cache = disk;
+      return this.list();
+    });
   }
 
-  async create(name: string, trackIds: string[] = []) {
-    const trimmed = name.trim() || "New playlist";
-    if (this.mode === "local") {
-      try {
-        const created = await api.createPlaylist({name: trimmed, trackIds});
-        this.cache = await api.playlists();
-        return created;
-      } catch {
-        // local fallback
-      }
-    }
-    const playlist: Playlist = {
-      id: `pl-${randomId()}`,
-      name: trimmed,
-      trackIds: [...trackIds],
-      createdAt: nowIso(),
-      updatedAt: nowIso(),
-    };
-    this.cache = [...this.cache, playlist];
-    writeLocal(this.cache);
-    return playlist;
+  create(name: string, trackIds: string[] = [], kind: Playlist["kind"] = "regular") {
+    return this.serial(async () => {
+      const body = {name: name.trim() || "New playlist", trackIds: [...trackIds], ...(kind ? {kind} : {})};
+      const created: Playlist = this.mode === "local"
+        ? await api.createPlaylist(body)
+        : {id: `pl-${randomId()}`, ...body, createdAt: nowIso(), updatedAt: nowIso()};
+      this.cache = [...this.cache, created];
+      if (this.mode === "cloud") writeLocal(this.cache);
+      return created;
+    });
   }
 
-  async update(id: string, patch: {name?: string; trackIds?: string[]}) {
-    if (this.mode === "local") {
-      try {
-        const updated = await api.updatePlaylist(id, patch);
-        this.cache = await api.playlists();
-        return updated;
-      } catch {
-        // local fallback
-      }
-    }
-    const existing = this.cache.find((p) => p.id === id);
+  private async apply(id: string, patch: PlaylistPatch) {
+    const existing = this.get(id);
     if (!existing) return null;
-    const updated: Playlist = {
-      ...existing,
-      name: patch.name !== undefined ? (patch.name.trim() || existing.name) : existing.name,
-      trackIds: patch.trackIds !== undefined ? [...patch.trackIds] : existing.trackIds,
-      updatedAt: nowIso(),
-    };
+    const name = patch.name?.trim() || existing.name;
+    const updated: Playlist = this.mode === "local"
+      ? await api.updatePlaylist(id, {...patch, name})
+      : {...existing, ...patch, name, updatedAt: nowIso()};
     this.cache = this.cache.map((p) => (p.id === id ? updated : p));
-    writeLocal(this.cache);
+    if (this.mode === "cloud") writeLocal(this.cache);
     return updated;
   }
 
-  async remove(id: string) {
-    if (this.mode === "local") {
-      try {
+  update(id: string, patch: PlaylistPatch) {
+    return this.serial(() => this.apply(id, patch));
+  }
+
+  /** Change the tracks starting from their latest saved state. */
+  editTracks(id: string, change: (trackIds: string[]) => string[], patch: Omit<PlaylistPatch, "trackIds"> = {}) {
+    return this.serial(async () => {
+      const existing = this.get(id);
+      return existing ? this.apply(id, {...patch, trackIds: change(existing.trackIds)}) : null;
+    });
+  }
+
+  remove(id: string) {
+    return this.serial(async () => {
+      if (this.mode === "local") {
         this.cache = await api.deletePlaylist(id);
-        return this.list();
-      } catch {
-        // local fallback
+      } else {
+        this.cache = this.cache.filter((p) => p.id !== id);
+        writeLocal(this.cache);
       }
-    }
-    this.cache = this.cache.filter((p) => p.id !== id);
-    writeLocal(this.cache);
-    return this.list();
+      return this.list();
+    });
   }
 
   clearLocal() {
     this.cache = [];
     writeLocal([]);
-    return [];
   }
 
-  async stripTrack(trackId: string) {
-    const previous = this.cache;
-    const next = previous.map((p) => {
-      if (!p.trackIds.includes(trackId)) return p;
-      return {...p, trackIds: p.trackIds.filter((id) => id !== trackId), updatedAt: nowIso()};
-    });
-    const changed = next.some((p, i) => p.trackIds.length !== previous[i].trackIds.length);
-    if (!changed) return this.list();
-    this.cache = next;
-    if (this.mode === "local") {
-      for (let i = 0; i < next.length; i += 1) {
-        if (next[i].trackIds.length === previous[i].trackIds.length) continue;
-        try {
-          await api.updatePlaylist(next[i].id, {trackIds: next[i].trackIds});
-        } catch {
-          writeLocal(this.cache);
-          return this.list();
-        }
-      }
-      try {
+  /** Drop songs that left the library. On disk the library does this itself. */
+  forgetTracks(trackIds: string[]) {
+    return this.serial(async () => {
+      if (this.mode === "local") {
         this.cache = await api.playlists();
-      } catch {
+      } else {
+        const gone = new Set(trackIds);
+        this.cache = this.cache.map((p) => p.trackIds.some((id) => gone.has(id))
+          ? {...p, trackIds: p.trackIds.filter((id) => !gone.has(id)), updatedAt: nowIso()}
+          : p);
         writeLocal(this.cache);
       }
-    } else {
-      writeLocal(this.cache);
-    }
-    return this.list();
+      return this.list();
+    });
   }
 }
 

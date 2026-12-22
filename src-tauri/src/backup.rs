@@ -129,7 +129,7 @@ fn export_inner(
     let tracks = scan_tracks(paths)?;
     let config = settings(paths);
     let overrides: HashMap<String, Override> =
-        read_json(&paths.state_directory.join("library.json"));
+        state::load(&overrides_path(paths))?;
 
     let dest = PathBuf::from(&dest_path);
     if let Some(parent) = dest.parent() {
@@ -227,15 +227,28 @@ fn export_inner(
         }
 
         let kept: HashSet<&str> = manifest.tracks.iter().map(|t| t.id.as_str()).collect();
+        // Custom artwork travels as `covers/<id>.<ext>`; restore maps the ids.
+        let custom = covers::custom_covers(paths);
+        for id in &kept {
+            if let Some(path) = custom.get(*id) {
+                if let Ok(bytes) = fs::read(path) {
+                    let name = format!("covers/{id}.{}", image_extension(&bytes));
+                    zip.start_file(&name, zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored))
+                        .map_err(display_err)?;
+                    zip.write_all(&bytes).map_err(display_err)?;
+                }
+            }
+        }
         manifest.overrides = overrides
             .into_iter()
             .filter(|(id, _)| kept.contains(id.as_str()))
             .collect();
         if options.include_playlists {
-            manifest.playlists = read_json(&playlists_path(paths));
+            manifest.playlists = state::load(&playlists_path(paths))?;
         }
         if options.include_settings {
-            manifest.prefs = Some(read_json(&paths.state_directory.join("player.json")));
+            manifest.prefs = Some(state::load(&prefs_path(paths))?);
             manifest.watch_folders = config.watch_folders;
         }
 
@@ -304,7 +317,7 @@ fn read_manifest(archive: &mut zip::ZipArchive<File>) -> Result<BackupManifest, 
 
 /// Audio files at the managed library root grouped by size, so content
 /// de-duplication only hashes files that could possibly match.
-fn root_files_by_size(paths: &LibraryPaths) -> HashMap<u64, Vec<PathBuf>> {
+pub fn root_files_by_size(paths: &LibraryPaths) -> HashMap<u64, Vec<PathBuf>> {
     let mut map: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     if let Ok(read) = fs::read_dir(&paths.music_directory) {
         for item in read.flatten() {
@@ -340,7 +353,8 @@ fn import_inner(
         ..Default::default()
     };
     let mut id_map: HashMap<String, String> = HashMap::new();
-    let mut written_names = Vec::new();
+    // Old id and file of every restored or already present track.
+    let mut restored: Vec<(String, PathBuf)> = Vec::new();
     let mut by_size = root_files_by_size(paths);
     let total = manifest.tracks.len().max(1);
 
@@ -426,10 +440,7 @@ fn import_inner(
         });
         if let Some(existing) = duplicate {
             let _ = fs::remove_file(&temp);
-            if let Some(name) = existing.file_name().and_then(|v| v.to_str()) {
-                id_map.insert(track.id.clone(), track_id("music", name));
-                written_names.push(name.to_owned());
-            }
+            restored.push((track.id.clone(), existing));
             result.tracks_duplicate += 1;
             continue;
         }
@@ -452,21 +463,24 @@ fn import_inner(
             let _ = fs::remove_file(&temp);
             display_err(error)
         })?;
-        if let Some(name) = destination.file_name().and_then(|v| v.to_str()) {
-            id_map.insert(track.id.clone(), track_id("music", name));
-            written_names.push(name.to_owned());
-        }
+        restored.push((track.id.clone(), destination.clone()));
         by_size.entry(size).or_default().push(destination);
         result.tracks_added += 1;
     }
 
     // Tracks restored (or already present) must not stay soft-hidden.
-    unhide_imported_basenames(paths, &written_names)?;
+    let files: Vec<PathBuf> = restored.iter().map(|(_, file)| file.clone()).collect();
+    for ((old, _), id) in restored.into_iter().zip(scan::adopt_each(paths, &files)?) {
+        if let Some(id) = id {
+            id_map.insert(old, id);
+        }
+    }
 
     if !result.cancelled {
         if options.restore_playlists && !manifest.playlists.is_empty() {
             emit_zip_progress(app, "Restoring playlists…", Some(0.93));
-            let mut list: Vec<Playlist> = read_json(&playlists_path(paths));
+            state::update(&playlists_path(paths), |list: &mut Vec<Playlist>| {
+            let has_favorites = list.iter().any(|playlist| playlist.kind.is_some());
             for playlist in &manifest.playlists {
                 if list.iter().any(|existing| existing.id == playlist.id) {
                     result.playlists_skipped += 1;
@@ -481,26 +495,48 @@ fn import_inner(
                     .collect();
                 list.push(Playlist {
                     track_ids,
+                    // Only one list can be the built-in favourites.
+                    kind: playlist.kind.clone().filter(|_| !has_favorites),
                     ..playlist.clone()
                 });
                 result.playlists_added += 1;
             }
-            write_json(&playlists_path(paths), &list)?;
+            Ok(())
+            })?;
         }
 
         if !manifest.overrides.is_empty() {
-            let mut current: HashMap<String, Override> =
-                read_json(&paths.state_directory.join("library.json"));
+            state::update(&overrides_path(paths), |current: &mut HashMap<String, Override>| {
             for (old, change) in &manifest.overrides {
                 let id = id_map.get(old).cloned().unwrap_or_else(|| old.clone());
                 current.entry(id).or_insert_with(|| change.clone());
             }
-            write_json(&paths.state_directory.join("library.json"), &current)?;
+            Ok(())
+            })?;
+        }
+
+        let cover_entries: Vec<String> = archive
+            .file_names()
+            .filter(|name| name.starts_with("covers/") && !name.contains(".."))
+            .map(str::to_owned)
+            .collect();
+        for name in cover_entries {
+            let Some(old) = Path::new(&name).file_stem().and_then(|v| v.to_str()) else { continue };
+            let id = id_map.get(old).cloned().unwrap_or_else(|| old.to_owned());
+            if let Ok(entry) = archive.by_name(&name) {
+                let mut bytes = Vec::new();
+                if entry.take(20 * 1024 * 1024).read_to_end(&mut bytes).is_ok() {
+                    let _ = covers::write_custom(paths, &id, &bytes);
+                }
+            }
         }
 
         if options.restore_settings {
             if let Some(prefs) = &manifest.prefs {
-                write_json(&paths.state_directory.join("player.json"), prefs)?;
+                state::update(&prefs_path(paths), |current: &mut PlayerPrefs| {
+                    *current = prefs.clone();
+                    Ok(())
+                })?;
                 result.settings_restored = true;
             }
         }
@@ -633,10 +669,11 @@ mod tests {
             id: "pl-test".into(),
             name: "Mix".into(),
             track_ids: vec![ids[1].clone(), ids[0].clone()],
+            kind: Some("favorites".into()),
             created_at: now_iso(),
             updated_at: now_iso(),
         }];
-        write_json(&playlists_path(&source), &playlists).unwrap();
+        state::save(&playlists_path(&source), &playlists).unwrap();
 
         let zip_file = source.data_root.join("backup.zip");
         let exported = export_inner(
@@ -661,7 +698,7 @@ mod tests {
         let first = import_inner(None, &target, zip_file.to_string_lossy().into_owned(), opts()).unwrap();
         assert_eq!(first.tracks_added, 2);
         assert_eq!(first.playlists_added, 1);
-        let restored: Vec<Playlist> = read_json(&playlists_path(&target));
+        let restored: Vec<Playlist> = state::load(&playlists_path(&target)).unwrap();
         assert_eq!(restored[0].track_ids, vec![ids[1].clone(), ids[0].clone()]);
 
         // Restoring again changes nothing: audio is deduped, playlist skipped.

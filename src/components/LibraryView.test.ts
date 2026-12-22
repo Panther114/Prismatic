@@ -1,6 +1,11 @@
 import {describe, expect, it} from "vitest";
-import type {Track} from "../types";
-import {bitrateKbps, formatBitrate, isLowQualityBitrate, sortTracks} from "./LibraryView";
+import type {Track, TrackQuality} from "../types";
+import {sortTracks} from "./LibraryView";
+import {equivalentBitrate, qualityDescription} from "../lib/quality";
+
+const quality = (score: number, cutoffHz: number, grade: TrackQuality["grade"]): TrackQuality => ({
+  score, grade, cutoffHz, loudness: -12, peakDb: -0.5,
+});
 
 const track = (id: string, values: Partial<Track> = {}): Track => ({
   id,
@@ -10,7 +15,7 @@ const track = (id: string, values: Partial<Track> = {}): Track => ({
   folder: "",
   mediaUrl: "",
   coverUrl: "/music-note.svg",
-  waveformUrl: "",
+
   title: id,
   artist: "Artist",
   album: "Album",
@@ -28,25 +33,29 @@ describe("library table sorting", () => {
     expect(tracks.map(({title}) => title)).toEqual(["Bravo", "alpha", "Charlie"]);
   });
 
-  it("sorts bitrate numerically and keeps unknown metadata last", () => {
-    const tracks = [track("unknown", {bitrate: null}), track("high", {bitrate: 320000}), track("low", {bitrate: 128})];
-    expect(sortTracks(tracks, "bitrate").map(({id}) => id)).toEqual(["low", "high", "unknown"]);
-    expect(sortTracks(tracks, "bitrate", "desc").map(({id}) => id)).toEqual(["high", "low", "unknown"]);
+  it("sorts by measured quality score and keeps unmeasured tracks last", () => {
+    const tracks = [
+      track("unmeasured", {quality: null}),
+      track("full", {quality: quality(100, 0, "excellent")}),
+      track("fake320", {quality: quality(34, 15_800, "low")}),
+    ];
+    expect(sortTracks(tracks, "quality").map(({id}) => id)).toEqual(["fake320", "full", "unmeasured"]);
+    expect(sortTracks(tracks, "quality", "desc").map(({id}) => id)).toEqual(["full", "fake320", "unmeasured"]);
   });
 });
 
-describe("library bitrate display", () => {
-  it("normalizes bits/second and kbps metadata", () => {
-    expect(bitrateKbps(320000)).toBe(320);
-    expect(bitrateKbps(320)).toBe(320);
-    expect(formatBitrate(128000)).toBe("128 kbps");
-    expect(formatBitrate(null)).toBeNull();
+describe("quality description", () => {
+  it("explains the score with the measured bandwidth", () => {
+    expect(qualityDescription(quality(34, 15_800, "low"))).toBe(
+      "Low quality · 34/100\nAudio stops at 15.8 kHz, as in a 128 kbps source.",
+    );
+    expect(qualityDescription(quality(100, 0, "excellent"))).toContain("No encoder cut-off");
   });
 
-  it("highlights only known bitrates below 320 kbps", () => {
-    expect(isLowQualityBitrate(319000)).toBe(true);
-    expect(isLowQualityBitrate(319)).toBe(true);
-    expect(isLowQualityBitrate(320000)).toBe(false);
-    expect(isLowQualityBitrate(null)).toBe(false);
+  it("maps encoder cut-offs to the usual MP3 bitrates", () => {
+    expect(equivalentBitrate(20_200)).toBe("320 kbps");
+    expect(equivalentBitrate(19_600)).toBe("256 kbps");
+    expect(equivalentBitrate(17_100)).toBe("160 kbps");
+    expect(equivalentBitrate(14_000)).toBe("below 128 kbps");
   });
 });

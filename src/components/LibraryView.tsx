@@ -1,46 +1,53 @@
-import {useDeferredValue, useEffect, useMemo, useRef, useState, type ComponentType, type MouseEvent, type UIEvent} from "react";
-import {createPortal} from "react-dom";
 import {
-  Album, ArrowDown, ArrowLeft, ArrowUp, Clock3, Heart, ListEnd, ListPlus, ListStart, LoaderCircle, Music2, Plus, Search, Trash2, UserRound, X,
+  Album, ArrowDown, ArrowLeft, ArrowUp, Clock3, Heart, ListEnd, ListPlus, ListStart, LoaderCircle, Music2, PencilLine, Plus, Search, Trash2,
+  UserRound, X,
 } from "lucide-react";
-import type {LibraryMode, LibrarySort, Playlist, Track} from "../types";
-import {CustomSelect} from "./CustomSelect";
-import {TrackContextMenu, type ContextMenuState} from "./TrackContextMenu";
+import {memo, useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent} from "react";
+import {isTauri} from "../api";
+import {useEvent} from "../hooks/useEvent";
+import {useVirtualRows} from "../hooks/useVirtualRows";
+import {artistKey, groupByArtist} from "../lib/artists";
+import {isRealCover} from "../lib/coverUtils";
+import {plural} from "../lib/errors";
+import {formatTime, formatTotalDuration} from "../lib/format";
+import {qualityDescription, qualityScore} from "../lib/quality";
+import {useTrackActions} from "../lib/trackActions";
+import type {LibraryMode, LibrarySort, QueueSource, Track} from "../types";
 import {CoverImage} from "./CoverImage";
+import {CustomSelect} from "./CustomSelect";
+import {TrackCover} from "./TrackCover";
 
-const ROW_HEIGHT = 36;
-const OVERSCAN = 7;
+/** Must match the height of .song-row. */
+const ROW_HEIGHT = 42;
+
+/** An opened artist or album. */
+export type Collection = {kind: "album" | "artist"; name: string};
 
 type Props = {
   tracks: Track[];
-  playlists: Playlist[];
   selectedId: string;
   loading: boolean;
-  importing?: boolean;
-  removingId: string;
+  importing: boolean;
   query: string;
   mode: LibraryMode;
   sort: LibrarySort;
-  TrackCover: ComponentType<{track: Track}>;
-  onQuery: (value: string) => void;
-  onMode: (mode: LibraryMode) => void;
-  onSort: (sort: LibrarySort) => void;
-  onPlay: (id: string) => void;
-  onAddPlaylist: (playlistId: string, trackId: string) => void;
-  onRemove: (id: string, title: string) => void;
-  onClear: () => void;
-  onImportFiles: () => void;
-  onImportFolder: () => void;
+  direction: LibrarySortDirection;
+  collection: Collection | null;
   favoriteIds: Set<string>;
   /** Most recently played first. */
   recentIds: string[];
-  canReveal: boolean;
+  onQuery: (value: string) => void;
+  onMode: (mode: LibraryMode) => void;
+  onSort: (sort: LibrarySort, direction: LibrarySortDirection) => void;
+  onCollection: (collection: Collection | null) => void;
+  /** Play the shown list, starting with one of its songs. */
+  onPlay: (ids: string[], startId: string, source: QueueSource) => void;
+  onImportFiles: () => void;
+  onImportFolder: () => void;
   onToggleFavorite: (ids: string[]) => void;
   onPlayNext: (ids: string[]) => void;
   onAddToQueue: (ids: string[]) => void;
-  onAddManyToPlaylist: (playlistId: string, ids: string[]) => void;
-  onRemoveMany: (ids: string[]) => void;
-  onReveal: (track: Track) => void;
+  onRemove: (ids: string[]) => void;
 };
 
 export type LibraryFilter = "all" | "favorites" | "recent";
@@ -63,40 +70,31 @@ export function selectRange(tracks: Track[], fromId: string, toId: string): stri
   return tracks.slice(start, end + 1).map((track) => track.id);
 }
 
-const formatTime = (seconds: number) => {
-  const value = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
-  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
-};
-
 export type LibrarySortDirection = "asc" | "desc";
 
-/**
- * Normalize metadata bitrates to kbps. The server reports bits/second while
- * browser-only tracks can already contain a kbps value.
- */
-export const bitrateKbps = (bitrate: number | null | undefined) => {
-  if (bitrate == null || !Number.isFinite(bitrate) || bitrate <= 0) return null;
-  return bitrate >= 1000 ? bitrate / 1000 : bitrate;
-};
-
-/** Display bitrate left of duration — kbps when known. */
-export const formatBitrate = (bitrate: number | null | undefined) => {
-  const kbps = bitrateKbps(bitrate);
-  if (kbps == null || kbps <= 0) return null;
-  return `${Math.round(kbps)} kbps`;
-};
-
-/** True when a known bitrate is below the lossless-quality threshold. */
-export const isLowQualityBitrate = (bitrate: number | null | undefined) => {
-  const kbps = bitrateKbps(bitrate);
-  return kbps != null && kbps < 320;
-};
+/** Measured quality as a coloured 0–100 score; the hover text explains it. */
+export function QualityBadge({track, measuring}: {track: Track; measuring: boolean}) {
+  const quality = track.quality;
+  if (!quality) {
+    if (track.unmeasurable) {
+      return <span className="song-quality" title="The quality of this file could not be measured.">—</span>;
+    }
+    return measuring
+      ? <span className="song-quality pending" title="Measuring audio quality…">···</span>
+      : <span className="song-quality" title="Quality is measured in the desktop app.">—</span>;
+  }
+  return (
+    <span className={`song-quality grade-${quality.grade}`} title={qualityDescription(quality)}>
+      <span className="quality-pill">{quality.score}</span>
+    </span>
+  );
+}
 
 type SortValue = string | number | null;
 
 function sortValue(track: Track, sort: LibrarySort): SortValue {
   if (sort === "duration") return Number.isFinite(track.duration) ? track.duration : null;
-  if (sort === "bitrate") return bitrateKbps(track.bitrate);
+  if (sort === "quality") return qualityScore(track);
   const value = track[sort];
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -129,572 +127,460 @@ export function sortTracks(
     .map(({track}) => track);
 }
 
-type SortColumnProps = {
-  field: LibrarySort;
-  label: string;
-  sort: LibrarySort;
-  direction: LibrarySortDirection;
-  onSort: (field: LibrarySort) => void;
-  className?: string;
-};
 
-function SortColumn({field, label, sort, direction, onSort, className = ""}: SortColumnProps) {
-  const active = sort === field;
-  const ariaSort = active ? (direction === "asc" ? "ascending" : "descending") : "none";
-  const Icon = active ? (direction === "asc" ? ArrowUp : ArrowDown) : null;
-  return (
-    <div className={`song-column ${className}`.trim()} role="columnheader" aria-sort={ariaSort}>
-      <button
-        type="button"
-        className={`song-column-button ${active ? "active" : ""}`}
-        onClick={() => onSort(field)}
-        title={`Sort by ${label}`}
-      >
-        <span>{label}</span>
-        {Icon ? <Icon size={12} strokeWidth={2} aria-hidden="true" /> : null}
-      </button>
-    </div>
-  );
-}
+type SortProps = {sort: LibrarySort; direction: LibrarySortDirection; onSort: Props["onSort"]};
 
-function TrackColumnHeader({
-  sort,
-  direction,
-  onSort,
-}: Pick<SortColumnProps, "sort" | "direction" | "onSort">) {
+const COLUMNS: Array<{field: LibrarySort; label: string; className: string}> = [
+  {field: "title", label: "Title", className: ""},
+  {field: "artist", label: "Artist", className: "song-column-artist"},
+  {field: "album", label: "Album", className: "song-column-album"},
+  {field: "quality", label: "Quality", className: "song-column-quality"},
+  {field: "duration", label: "Length", className: "song-column-length"},
+];
+
+function TrackColumnHeader({sort, direction, onSort}: SortProps) {
   return (
     <div className="song-column-header" role="row">
       <div className="song-column-grid">
-        <span className="song-column-cover" aria-hidden="true" />
-        <SortColumn field="title" label="Song name" sort={sort} direction={direction} onSort={onSort} />
-        <SortColumn field="artist" label="Author" sort={sort} direction={direction} onSort={onSort} className="song-column-author" />
-        <SortColumn field="album" label="Album" sort={sort} direction={direction} onSort={onSort} className="song-column-album" />
-        <SortColumn field="bitrate" label="Quality" sort={sort} direction={direction} onSort={onSort} className="song-column-quality" />
-        <SortColumn field="duration" label="Length" sort={sort} direction={direction} onSort={onSort} className="song-column-length" />
+        <span aria-hidden="true" />
+        {COLUMNS.map(({field, label, className}) => {
+          const active = sort === field;
+          const Icon = direction === "asc" ? ArrowUp : ArrowDown;
+          return (
+            <div
+              key={field}
+              className={`song-column ${className}`}
+              role="columnheader"
+              aria-sort={active ? (direction === "asc" ? "ascending" : "descending") : "none"}
+            >
+              <button
+                type="button"
+                className={`song-column-button ${active ? "active" : ""}`}
+                onClick={() => onSort(field, active && direction === "asc" ? "desc" : "asc")}
+              >
+                <span>{label}</span>
+                {active ? <Icon size={12} strokeWidth={2} aria-hidden="true" /> : null}
+              </button>
+            </div>
+          );
+        })}
       </div>
-      <span className="song-column-actions" aria-hidden="true" />
+      <span aria-hidden="true" />
     </div>
   );
 }
 
-function VirtualTrackList({
-  tracks,
-  selectedId,
-  playlists,
-  sort,
-  direction,
-  TrackCover,
-  onPlay,
-  onAddPlaylist,
-  onRemove,
-  removingId,
-  onSort,
-  favoriteIds,
-  checkedIds,
-  onRowSelect,
-  onRowContext,
-  onToggleFavorite,
-}: Pick<Props, "tracks" | "selectedId" | "playlists" | "TrackCover" | "onPlay" | "onAddPlaylist" | "onRemove" | "removingId" | "favoriteIds" | "onToggleFavorite"> & {
-  sort: LibrarySort;
-  direction: LibrarySortDirection;
-  onSort: (field: LibrarySort) => void;
-  checkedIds: Set<string>;
-  /** Returns true when the click was a selection gesture (ctrl/cmd/shift). */
-  onRowSelect: (track: Track, event: MouseEvent<HTMLElement>) => boolean;
-  onRowContext: (track: Track, event: MouseEvent<HTMLElement>) => void;
-}) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(640);
-  /** Only one “add to playlist” menu open at a time; closed on pick / outside / Escape. */
-  const [openMenuTrackId, setOpenMenuTrackId] = useState<string | null>(null);
-  /** Fixed viewport anchor for the open menu. Portalling the popover out of the
-   * scrolling list avoids clipping and lets it sit above the persistent player. */
-  const [menuAnchor, setMenuAnchor] = useState<{left: number; top: number} | null>(null);
-  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2;
-  const end = Math.min(tracks.length, start + visibleCount);
-  const visible = tracks.slice(start, end);
+type RowProps = {
+  track: Track;
+  selected: boolean;
+  checked: boolean;
+  favorite: boolean;
+  onActivate: (track: Track, event: MouseEvent<HTMLElement>) => void;
+  onContext: (track: Track, event: MouseEvent<HTMLElement>, playlists?: boolean) => void;
+  onToggleFavorite: (ids: string[]) => void;
+  onRemove: (ids: string[]) => void;
+};
 
-  useEffect(() => {
-    const element = containerRef.current;
-    if (!element) return;
-    const measure = () => {
-      const height = element.clientHeight;
-      if (height > 0) setViewportHeight(height);
-    };
-    measure();
-    const observer = typeof ResizeObserver !== "undefined"
-      ? new ResizeObserver(measure)
-      : null;
-    observer?.observe(element);
-    window.addEventListener("resize", measure);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, [tracks.length]);
-
-  useEffect(() => {
-    if (!openMenuTrackId) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      // The popover is portalled to <body>, so it is no longer a descendant of
-      // the details element. Treat either surface as an inside click.
-      if (target?.closest?.(".song-playlist-menu, .song-menu-popover")) return;
-      setOpenMenuTrackId(null);
-      setMenuAnchor(null);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpenMenuTrackId(null);
-        setMenuAnchor(null);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [openMenuTrackId]);
-
-  // Close menu when its row scrolls out of the virtual window.
-  useEffect(() => {
-    if (!openMenuTrackId) return;
-    if (!tracks.some((track) => track.id === openMenuTrackId)) {
-      setOpenMenuTrackId(null);
-      setMenuAnchor(null);
-    }
-  }, [openMenuTrackId, tracks]);
-
-  const onScroll = (event: UIEvent<HTMLDivElement>) => {
-    const element = event.currentTarget;
-    setScrollTop(element.scrollTop);
-    if (element.clientHeight !== viewportHeight) setViewportHeight(element.clientHeight);
-    if (openMenuTrackId) {
-      setOpenMenuTrackId(null);
-      setMenuAnchor(null);
-    }
-  };
-
-  const togglePlaylistMenu = (trackId: string, event: MouseEvent<HTMLElement>) => {
-    if (openMenuTrackId === trackId) {
-      setOpenMenuTrackId(null);
-      setMenuAnchor(null);
-      return;
-    }
-    const rect = event.currentTarget.getBoundingClientRect();
-    // Use the pointer location when available so the menu opens directly above
-    // the cursor; keyboard activation falls back to the summary bounds.
-    const pointerX = event.clientX > 0 ? event.clientX : rect.right;
-    const pointerY = event.clientY > 0 ? event.clientY : rect.bottom;
-    const viewportWidth = Math.max(
-      320,
-      typeof window !== "undefined" ? (window.innerWidth || document.documentElement.clientWidth || 1024) : 1024,
-    );
-    const viewportHeight = Math.max(
-      80,
-      typeof window !== "undefined" ? (window.innerHeight || document.documentElement.clientHeight || 640) : 640,
-    );
-    const gap = 8;
-    // The popover has a 300px max-height; estimating the natural height keeps
-    // the placement stable without a layout read after the portal mounts.
-    const estimatedHeight = Math.min(300, Math.max(42, 10 + playlists.length * 34), viewportHeight - gap * 2);
-    const width = 190;
-    const left = Math.min(viewportWidth - width - gap, Math.max(gap, pointerX - width));
-    const opensAbove = pointerY + estimatedHeight + gap > viewportHeight - gap;
-    const top = opensAbove
-      ? Math.max(gap, pointerY - estimatedHeight - gap)
-      : Math.min(viewportHeight - estimatedHeight - gap, pointerY + gap);
-    setMenuAnchor({left, top});
-    setOpenMenuTrackId(trackId);
-  };
-
-  const menuTrack = openMenuTrackId ? tracks.find((track) => track.id === openMenuTrackId) : null;
-  const menuPortal = menuTrack && menuAnchor && typeof document !== "undefined"
-    ? createPortal(
-      <div
-        className="song-menu-popover song-menu-popover-portal"
-        role="menu"
-        style={{left: menuAnchor.left, top: menuAnchor.top}}
-        onPointerDown={(event) => event.stopPropagation()}
+const TrackRow = memo(function TrackRow({
+  track, selected, checked, favorite, onActivate, onContext, onToggleFavorite, onRemove,
+}: RowProps) {
+  const favoriteLabel = favorite ? `Remove ${track.title} from favorites` : `Add ${track.title} to favorites`;
+  return (
+    <article
+      className={`song-row ${selected ? "selected" : ""} ${checked ? "checked" : ""}`}
+      aria-selected={checked || undefined}
+      onContextMenu={(event) => onContext(track, event)}
+    >
+      <button
+        type="button"
+        className="song-main"
+        onClick={(event) => onActivate(track, event)}
+        aria-label={`${track.title} by ${track.artist}`}
       >
-        {!playlists.length ? <span className="song-menu-empty">No playlists yet</span> : null}
-        {playlists.map((playlist) => (
-          <button
-            type="button"
-            key={playlist.id}
-            role="menuitem"
-            disabled={playlist.trackIds.includes(menuTrack.id)}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onAddPlaylist(playlist.id, menuTrack.id);
-              setOpenMenuTrackId(null);
-              setMenuAnchor(null);
-            }}
-          >
-            <Music2 size={13} />{playlist.trackIds.includes(menuTrack.id) ? `In ${playlist.name}` : playlist.name}
-          </button>
-        ))}
-      </div>,
-      document.body,
-    )
-    : null;
+        <TrackCover track={track} />
+        <span className="song-copy">
+          <strong>{track.title}</strong>
+          <small>{track.artist}</small>
+        </span>
+        <span className="song-artist">{track.artist || "Unknown artist"}</span>
+        <span className="song-album">{track.album || "Unknown album"}</span>
+        <QualityBadge track={track} measuring={isTauri} />
+        <time className="song-duration">{formatTime(track.duration)}</time>
+      </button>
+      <div className="song-row-actions">
+        <button
+          type="button"
+          className={`song-favorite ${favorite ? "on" : ""}`}
+          title={favorite ? "Remove from favorites" : "Add to favorites"}
+          aria-label={favoriteLabel}
+          aria-pressed={favorite}
+          onClick={() => onToggleFavorite([track.id])}
+        >
+          <Heart size={15} fill={favorite ? "currentColor" : "none"} />
+        </button>
+        <button
+          type="button"
+          title="Add to playlist"
+          aria-label={`Add ${track.title} to a playlist`}
+          onClick={(event) => onContext(track, event, true)}
+        >
+          <ListPlus size={15} />
+        </button>
+        <button
+          type="button"
+          className="song-remove"
+          title="Remove from library…"
+          aria-label={`Remove ${track.title} from library`}
+          onClick={() => onRemove([track.id])}
+        >
+          <Trash2 size={15} />
+        </button>
+      </div>
+    </article>
+  );
+});
 
+function TrackTable({tracks, selectedId, checkedIds, favoriteIds, sort, direction, onSort, ...actions}: SortProps & {
+  tracks: Track[];
+  selectedId: string;
+  checkedIds: Set<string>;
+  favoriteIds: Set<string>;
+} & Pick<RowProps, "onActivate" | "onContext" | "onToggleFavorite" | "onRemove">) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const {start, end, before, after} = useVirtualRows(scroller, list, tracks.length, ROW_HEIGHT);
   return (
     <div className="song-table">
       <TrackColumnHeader sort={sort} direction={direction} onSort={onSort} />
-      <div ref={containerRef} className="song-list custom-scroll" onScroll={onScroll}>
-        <div style={{height: start * ROW_HEIGHT}} aria-hidden="true" />
-        {visible.map((track) => {
-          const bitrateLabel = formatBitrate(track.bitrate);
-          const menuOpen = openMenuTrackId === track.id;
-          return (
-          <article
-            key={track.id}
-            className={`song-row ${selectedId === track.id ? "selected" : ""} ${checkedIds.has(track.id) ? "checked" : ""}`}
-            aria-selected={checkedIds.has(track.id) || undefined}
-            onContextMenu={(event) => onRowContext(track, event)}
-          >
-            <button
-              type="button"
-              className="song-main"
-              onClick={(event) => {
-                if (onRowSelect(track, event)) return;
-                onPlay(track.id);
-                if (event.detail > 0) event.currentTarget.blur();
-              }}
-              aria-label={`${track.title} by ${track.artist}`}
-            >
-              <TrackCover track={track} />
-              <span className="song-copy">
-                <strong>{track.title}</strong>
-                <small>{track.artist}</small>
-              </span>
-              <span className="song-artist">{track.artist || "Unknown artist"}</span>
-              <span className="song-album">{track.album || "Unknown album"}</span>
-              <span className={`song-bitrate ${isLowQualityBitrate(track.bitrate) ? "low-quality" : ""}`} title={bitrateLabel ? "Audio bitrate" : "Audio bitrate unavailable"}>
-                {bitrateLabel || "—"}
-              </span>
-              <time className="song-duration">{formatTime(track.duration)}</time>
-            </button>
-          <div className="song-row-actions">
-            <button
-              type="button"
-              className={`song-favorite ${favoriteIds.has(track.id) ? "on" : ""}`}
-              title={favoriteIds.has(track.id) ? "Remove from favorites" : "Add to favorites"}
-              aria-label={`${favoriteIds.has(track.id) ? "Remove" : "Add"} ${track.title} ${favoriteIds.has(track.id) ? "from" : "to"} favorites`}
-              aria-pressed={favoriteIds.has(track.id)}
-              onClick={() => onToggleFavorite([track.id])}
-            >
-              <Heart size={14} fill={favoriteIds.has(track.id) ? "currentColor" : "none"} />
-            </button>
-            <details
-              className="song-playlist-menu"
-              open={menuOpen}
-              onToggle={(event) => {
-                // Controlled open state so the menu always dismisses cleanly after a pick.
-                const nextOpen = event.currentTarget.open;
-                setOpenMenuTrackId(nextOpen ? track.id : (openMenuTrackId === track.id ? null : openMenuTrackId));
-              }}
-            >
-              <summary
-                title="Add to playlist"
-                aria-label={`Add ${track.title} to a playlist`}
-                onClick={(event) => {
-                  // Prevent summary default toggle fighting controlled state.
-                  event.preventDefault();
-                  togglePlaylistMenu(track.id, event);
-                }}
-              >
-                <ListPlus size={14} />
-              </summary>
-            </details>
-            <button
-              type="button"
-              className="song-remove"
-              title="Remove from library"
-              aria-label={`Remove ${track.title} from library`}
-              disabled={removingId === track.id}
-              onClick={() => onRemove(track.id, track.title)}
-            >
-              {removingId === track.id ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}
-            </button>
-          </div>
-          </article>
-          );
-        })}
-        <div style={{height: Math.max(0, tracks.length - end) * ROW_HEIGHT}} aria-hidden="true" />
+      <div ref={scroller} className="song-list custom-scroll">
+        <div ref={list} style={{paddingTop: before, paddingBottom: after}}>
+          {tracks.slice(start, end).map((track) => (
+            <TrackRow
+              key={track.id}
+              track={track}
+              selected={selectedId === track.id}
+              checked={checkedIds.has(track.id)}
+              favorite={favoriteIds.has(track.id)}
+              {...actions}
+            />
+          ))}
+        </div>
       </div>
-      {menuPortal}
     </div>
   );
 }
 
-export function LibraryView(props: Props) {
-  const deferredQuery = useDeferredValue(props.query.trim().toLowerCase());
-  const [collection, setCollection] = useState<{kind: "album" | "artist"; name: string} | null>(null);
-  const [sortDirection, setSortDirection] = useState<LibrarySortDirection>("asc");
-  const sortFieldRef = useRef<LibrarySort>(props.sort);
-  const sortedFieldRef = useRef<LibrarySort | null>(null);
-  const [filter, setFilter] = useState<LibraryFilter>("all");
-  const [checked, setChecked] = useState<Set<string>>(() => new Set());
-  const anchorRef = useRef<string | null>(null);
-  const [menu, setMenu] = useState<ContextMenuState | null>(null);
-  const tracksById = useMemo(() => new Map(props.tracks.map((track) => [track.id, track])), [props.tracks]);
+export type TrackGroup = {key: string; name: string; tracks: Track[]};
 
-  // Keep the local direction in sync if the parent restores a preference or
-  // changes the field externally. Clicking a new header always starts ASC.
-  useEffect(() => {
-    if (sortFieldRef.current !== props.sort) {
-      sortFieldRef.current = props.sort;
-      sortedFieldRef.current = null;
-      setSortDirection("asc");
-    }
-  }, [props.sort]);
+export function groupByAlbum(tracks: Track[]): TrackGroup[] {
+  const groups = new Map<string, TrackGroup>();
+  for (const track of tracks) {
+    const name = track.album.trim() || "Unknown album";
+    const key = name.toLowerCase();
+    const group = groups.get(key);
+    if (group) group.tracks.push(track);
+    else groups.set(key, {key, name, tracks: [track]});
+  }
+  return [...groups.values()];
+}
 
-  const handleSort = (field: LibrarySort) => {
-    if (field !== sortFieldRef.current) {
-      sortFieldRef.current = field;
-      sortedFieldRef.current = field;
-      setSortDirection("asc");
-      props.onSort(field);
-      return;
-    }
-    // The first click on a column establishes ascending order. This keeps a
-    // default title sort from unexpectedly jumping to descending on click.
-    if (sortedFieldRef.current !== field) {
-      sortedFieldRef.current = field;
-      setSortDirection("asc");
-      return;
-    }
-    setSortDirection((current) => current === "asc" ? "desc" : "asc");
+const total = (tracks: Track[]) => tracks.reduce((sum, track) => sum + track.duration, 0);
+
+/** Order artist or album tiles by the chosen field; "title" and the group's own field mean its name. */
+export function sortGroups(groups: TrackGroup[], kind: Collection["kind"], sort: LibrarySort, direction: LibrarySortDirection) {
+  const sign = direction === "asc" ? 1 : -1;
+  const compare = (a: string, b: string) => a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"});
+  const quality = (group: TrackGroup) => {
+    const scores = group.tracks.flatMap((track) => qualityScore(track) ?? []);
+    return scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : null;
   };
+  const value = (group: TrackGroup): string | number | null => {
+    if (sort === "duration") return total(group.tracks);
+    if (sort === "quality") return quality(group);
+    if (sort !== "title" && sort !== kind) return group.tracks[0][sort];
+    return group.name;
+  };
+  return groups
+    .map((group) => ({group, value: value(group), unknown: group.name.startsWith("Unknown ")}))
+    .sort((a, b) => {
+      if (a.unknown !== b.unknown) return a.unknown ? 1 : -1;
+      if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
+      const result = typeof a.value === "number" && typeof b.value === "number"
+        ? a.value - b.value
+        : compare(String(a.value), String(b.value));
+      return result * sign || compare(a.group.name, b.group.name);
+    })
+    .map(({group}) => group);
+}
 
-  const filtered = useMemo(() => {
-    const base = filter === "favorites"
-      ? props.tracks.filter((track) => props.favoriteIds.has(track.id))
-      : filter === "recent"
-        ? orderByIds(props.tracks, props.recentIds)
-        : props.tracks;
-    const matches = deferredQuery
-      ? base.filter((track) =>
-          track.title.toLowerCase().includes(deferredQuery)
-          || track.artist.toLowerCase().includes(deferredQuery)
-          || track.album.toLowerCase().includes(deferredQuery))
-      : base;
-    // "Recent" is ordered by recency, not by the column sort.
-    return filter === "recent" ? matches : sortTracks(matches, props.sort, sortDirection);
-  }, [deferredQuery, filter, props.favoriteIds, props.recentIds, props.sort, props.tracks, sortDirection]);
+const matches = (track: Track, query: string) =>
+  [track.title, track.artist, track.album].some((text) => text.toLowerCase().includes(query));
 
-  // Selection must never point at rows that left the list (removed or filtered out).
+const EMPTY_TEXT: Record<LibraryFilter, {title: string; text: string}> = {
+  all: {title: "No matches", text: "No title, artist or album contains this text."},
+  favorites: {title: "No favorites", text: "Songs marked with a heart are listed here."},
+  recent: {title: "No recent songs", text: "Played songs are listed here, the latest first."},
+};
+
+const EMPTY_LIBRARY = {
+  title: "The library is empty",
+  text: "Audio files can be dropped anywhere in this window or added as files or folders. Prismatic copies them, so the originals stay untouched.",
+};
+
+export const LibraryView = memo(function LibraryView(props: Props) {
+  const {tracks, mode, sort, direction, collection, favoriteIds, recentIds, onPlay} = props;
+  const actions = useTrackActions();
+  const [filter, setFilter] = useState<LibraryFilter>("all");
+  const [collectionQuery, setCollectionQuery] = useState("");
+  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const anchor = useRef<string | null>(null);
+  const query = useDeferredValue((collection ? collectionQuery : props.query).trim().toLowerCase());
+  const collectionId = collection ? `${collection.kind}:${collection.name}` : "";
+
+  useEffect(() => {
+    setCollectionQuery("");
+    setChecked(new Set());
+    anchor.current = null;
+  }, [collectionId]);
+
+  /** Songs of the opened artist or album, or of the chosen filter. */
+  const base = useMemo(() => {
+    if (collection?.kind === "album") {
+      return groupByAlbum(tracks).find((group) => group.key === collection.name.toLowerCase())?.tracks ?? [];
+    }
+    if (collection) return groupByArtist(tracks).find((group) => group.key === artistKey(collection.name))?.tracks ?? [];
+    if (filter === "favorites") return tracks.filter((track) => favoriteIds.has(track.id));
+    if (filter === "recent") return orderByIds(tracks, recentIds);
+    return tracks;
+  }, [collection, favoriteIds, filter, recentIds, tracks]);
+
+  const shown = useMemo(() => {
+    const found = query ? base.filter((track) => matches(track, query)) : base;
+    // "Recent" is ordered by recency, not by column.
+    return filter === "recent" && !collection ? found : sortTracks(found, sort, direction);
+  }, [base, collection, direction, filter, query, sort]);
+
+  const tiles = !collection && mode !== "songs";
+  const groups = useMemo(() => {
+    if (!tiles) return [];
+    const kind = mode === "albums" ? "album" : "artist";
+    return sortGroups(kind === "album" ? groupByAlbum(shown) : groupByArtist(shown), kind, sort, direction);
+  }, [direction, mode, shown, sort, tiles]);
+
+  // The selection never contains songs that left the list.
   useEffect(() => {
     setChecked((current) => {
       if (!current.size) return current;
-      const visible = new Set(filtered.map((track) => track.id));
+      const visible = new Set(shown.map((track) => track.id));
       const next = new Set([...current].filter((id) => visible.has(id)));
       return next.size === current.size ? current : next;
     });
-  }, [filtered]);
+  }, [shown]);
 
-  useEffect(() => {
-    if (!checked.size) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || document.querySelector('.context-menu, [role="dialog"]')) return;
-      setChecked(new Set());
-      anchorRef.current = null;
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [checked.size]);
-
-  /** ctrl/cmd toggles a row, shift selects a range; plain clicks fall through to play. */
-  const handleRowSelect = (track: Track, event: MouseEvent<HTMLElement>) => {
-    const list = detailTracks || filtered;
-    if (event.shiftKey && anchorRef.current) {
-      const range = selectRange(list, anchorRef.current, track.id);
-      setChecked(new Set(event.ctrlKey || event.metaKey ? [...checked, ...range] : range));
-      return true;
-    }
-    if (event.ctrlKey || event.metaKey || event.shiftKey) {
-      setChecked((current) => {
-        const next = new Set(current);
-        if (next.has(track.id)) next.delete(track.id);
-        else next.add(track.id);
-        return next;
-      });
-      anchorRef.current = track.id;
-      return true;
-    }
-    if (checked.size) setChecked(new Set());
-    anchorRef.current = track.id;
-    return false;
-  };
-
-  const handleRowContext = (track: Track, event: MouseEvent<HTMLElement>) => {
-    event.preventDefault();
-    // Acting on a row outside the selection means "just this row".
-    const ids = checked.has(track.id) ? [...checked] : [track.id];
-    if (!checked.has(track.id)) setChecked(new Set());
-    setMenu({x: event.clientX, y: event.clientY, ids});
-  };
-
-  const bulkIds = [...checked];
   const clearSelection = () => {
     setChecked(new Set());
-    anchorRef.current = null;
+    anchor.current = null;
   };
 
-  const groups = useMemo(() => {
-    const field = props.mode === "albums" ? "album" : "artist";
-    const map = new Map<string, Track[]>();
-    for (const track of filtered) {
-      const value = track[field].trim() || (field === "album" ? "Unknown album" : "Unknown artist");
-      const list = map.get(value);
-      if (list) list.push(track);
-      else map.set(value, [track]);
+  const onKey = useEvent((event: KeyboardEvent) => {
+    if (document.querySelector('.context-menu, [role="dialog"]')) return;
+    const typing = (event.target as HTMLElement | null)?.closest?.("input, textarea");
+    if (event.key === "Escape" && !typing) {
+      if (checked.size) clearSelection();
+      else if (collection) props.onCollection(null);
+    } else if (event.key.toLowerCase() === "a" && (event.ctrlKey || event.metaKey) && !typing && !tiles) {
+      event.preventDefault();
+      setChecked(new Set(shown.map((track) => track.id)));
     }
-    return [...map.entries()].sort(([a], [b]) => a.localeCompare(b, undefined, {sensitivity: "base"}));
-  }, [filtered, props.mode]);
+  });
+  useEffect(() => {
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onKey]);
 
-  const detailTracks = collection
-    ? filtered.filter((track) =>
-        collection.kind === "album"
-          ? (track.album.trim() || "Unknown album") === collection.name
-          : (track.artist.trim() || "Unknown artist") === collection.name)
-    : null;
+  const play = useEvent((id: string) => {
+    let source: QueueSource = {kind: "library"};
+    if (collection) source = {kind: "list", name: collection.name};
+    else if (query) source = {kind: "list", name: `Search: ${props.query.trim()}`};
+    else if (filter !== "all") source = {kind: "list", name: filter === "favorites" ? "Favorites" : "Recently played"};
+    onPlay(shown.map((track) => track.id), id, source);
+  });
+
+  /** Ctrl toggles a row and Shift selects a range; a plain click plays. */
+  const activate = useEvent((track: Track, event: MouseEvent<HTMLElement>) => {
+    const toggle = event.ctrlKey || event.metaKey;
+    if (event.shiftKey && anchor.current) {
+      const range = selectRange(shown, anchor.current, track.id);
+      setChecked(new Set(toggle ? [...checked, ...range] : range));
+      return;
+    }
+    anchor.current = track.id;
+    if (toggle || event.shiftKey) {
+      const next = new Set(checked);
+      if (!next.delete(track.id)) next.add(track.id);
+      setChecked(next);
+      return;
+    }
+    if (checked.size) setChecked(new Set());
+    play(track.id);
+  });
+
+  const openMenu = useEvent((track: Track, event: MouseEvent<HTMLElement>, playlists: boolean = false) => {
+    event.preventDefault();
+    // A row outside the selection stands for itself.
+    const ids = checked.has(track.id) ? [...checked] : [track.id];
+    if (!checked.has(track.id) && checked.size) setChecked(new Set());
+    actions?.openTrackMenu(ids, event, {playlists, play: () => play(track.id)});
+  });
+
+  const selection = shown.filter((track) => checked.has(track.id)).map((track) => track.id);
+  const empty = tracks.length ? (query ? EMPTY_TEXT.all : EMPTY_TEXT[filter]) : EMPTY_LIBRARY;
+  const DirectionIcon = direction === "asc" ? ArrowUp : ArrowDown;
+  const count = tiles
+    ? plural(groups.length, mode === "albums" ? "album" : "artist")
+    : plural(shown.length, "song");
 
   return (
     <section className="library-v2" aria-labelledby="library-title">
-      <header className="library-toolbar">
+      <header className={`library-toolbar ${collection ? "in-collection" : ""}`}>
+        {collection ? (
+          <button
+            type="button"
+            className="pl-back"
+            onClick={() => props.onCollection(null)}
+            title={`All ${collection.kind}s`}
+            aria-label={`Back to all ${collection.kind}s`}
+          >
+            <ArrowLeft size={16} />
+          </button>
+        ) : null}
         <div className="library-title-compact">
-          <span className="eyebrow">Your music</span>
-          <h1 id="library-title">{collection?.name || "Library"}</h1>
-          <p>{filtered.length} {filtered.length === 1 ? "track" : "tracks"}</p>
+          <h1 id="library-title" title={collection?.name}>{collection?.name || "Library"}</h1>
+          <p>{count}{collection ? ` · ${formatTotalDuration(total(shown))}` : ""}</p>
         </div>
         {!collection ? (
           <>
-          <div className="segmented-control" aria-label="Library view">
-            <button type="button" className={props.mode === "songs" ? "active" : ""} onClick={() => props.onMode("songs")}>Songs</button>
-            <button type="button" className={props.mode === "albums" ? "active" : ""} onClick={() => props.onMode("albums")}>Albums</button>
-            <button type="button" className={props.mode === "artists" ? "active" : ""} onClick={() => props.onMode("artists")}>Artists</button>
-          </div>
-          <div className="segmented-control library-filter" aria-label="Show">
-            <button type="button" className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>All</button>
-            <button type="button" className={filter === "favorites" ? "active" : ""} onClick={() => setFilter("favorites")}><Heart size={11} />Favorites</button>
-            <button type="button" className={filter === "recent" ? "active" : ""} onClick={() => setFilter("recent")}>Recent</button>
-          </div>
-          <label className="library-search-v2">
-            <Search size={14} aria-hidden="true" />
-            <input value={props.query} onChange={(event) => props.onQuery(event.target.value)} placeholder="Search your library" aria-label="Search library" />
-            {props.query ? <button type="button" onClick={() => props.onQuery("")} aria-label="Clear search"><X size={14} /></button> : null}
-          </label>
+            <div className="segmented-control" role="group" aria-label="Library view">
+              {(["songs", "albums", "artists"] as const).map((item) => (
+                <button type="button" key={item} className={mode === item ? "active" : ""} aria-pressed={mode === item} onClick={() => props.onMode(item)}>
+                  {item[0].toUpperCase() + item.slice(1)}
+                </button>
+              ))}
+            </div>
+            <div className="segmented-control library-filter" role="group" aria-label="Shown songs">
+              {(["all", "favorites", "recent"] as const).map((item) => (
+                <button type="button" key={item} className={filter === item ? "active" : ""} aria-pressed={filter === item} onClick={() => setFilter(item)}>
+                  {item[0].toUpperCase() + item.slice(1)}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : null}
+        <label className="library-search-v2">
+          <Search size={15} aria-hidden="true" />
+          <input
+            value={collection ? collectionQuery : props.query}
+            onChange={(event) => (collection ? setCollectionQuery : props.onQuery)(event.target.value)}
+            placeholder={collection ? `Search this ${collection.kind}` : "Search the library"}
+            aria-label="Search library"
+          />
+          {(collection ? collectionQuery : props.query) ? (
+            <button type="button" onClick={() => (collection ? setCollectionQuery : props.onQuery)("")} aria-label="Clear search"><X size={15} /></button>
+          ) : null}
+        </label>
+        <div className="library-sort">
           <CustomSelect
             className="library-sort-select"
             ariaLabel="Sort library"
-            value={props.sort}
-            onChange={(value) => handleSort(value as LibrarySort)}
-            options={[
-              {value: "title", label: "Title"},
-              {value: "artist", label: "Artist"},
-              {value: "album", label: "Album"},
-              {value: "bitrate", label: "Quality"},
-              {value: "duration", label: "Duration"},
-            ]}
+            value={sort}
+            onChange={(value) => props.onSort(value as LibrarySort, value === sort ? direction : "asc")}
+            options={COLUMNS.map(({field, label}) => ({value: field, label}))}
           />
-          </>
-        ) : <button type="button" className="back-link" onClick={() => setCollection(null)}><ArrowLeft size={15} />All {collection.kind}s</button>}
-        <div className="library-actions">
-          <button type="button" className="primary-button" disabled={props.importing} onClick={props.onImportFiles}><Plus size={14} />{props.importing ? "Importing…" : "Add music"}</button>
-          <button type="button" className="quiet-button" disabled={props.importing} onClick={props.onImportFolder}>Folder</button>
-          <button type="button" className="quiet-button danger" disabled={!props.tracks.length} onClick={props.onClear} title="Clear library"><Trash2 size={14} /><span>Clear</span></button>
+          <button
+            type="button"
+            className="sort-direction"
+            onClick={() => props.onSort(sort, direction === "asc" ? "desc" : "asc")}
+            title={direction === "asc" ? "Ascending" : "Descending"}
+            aria-label={direction === "asc" ? "Sort descending" : "Sort ascending"}
+          >
+            <DirectionIcon size={15} />
+          </button>
         </div>
+        {!collection ? (
+          <div className="library-actions">
+            <button type="button" className="primary-button" disabled={props.importing} onClick={props.onImportFiles}>
+              {props.importing ? <LoaderCircle className="spin" size={14} /> : <Plus size={15} />}{props.importing ? "Importing…" : "Add music"}
+            </button>
+            <button type="button" className="quiet-button" disabled={props.importing} onClick={props.onImportFolder}>Add folder</button>
+          </div>
+        ) : null}
       </header>
 
       {props.loading ? (
         <div className="library-skeleton" aria-label="Loading library">
           {Array.from({length: 8}, (_, index) => <i key={index} />)}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : !shown.length ? (
         <div className="library-empty">
           <Music2 size={34} />
-          <h2>{props.tracks.length ? (filter === "favorites" && !deferredQuery ? "No favorites yet" : filter === "recent" && !deferredQuery ? "Nothing played yet" : "No matches") : "Your library is ready for music"}</h2>
-          <p>{props.tracks.length
-            ? (filter === "favorites" && !deferredQuery ? "Tap the heart on a song to keep it here."
-              : filter === "recent" && !deferredQuery ? "Songs you play will show up here."
-                : "Try another title, artist, or album.")
-            : "Drop files anywhere, or add a folder. Prismatic copies them into your library, so originals stay untouched."}</p>
-          {!props.tracks.length ? <button type="button" className="primary-button" disabled={props.importing} onClick={props.onImportFiles}><Plus size={16} />{props.importing ? "Importing…" : "Add music"}</button> : null}
-        </div>
-      ) : props.mode === "songs" || detailTracks ? (
-        <>
-          {checked.size ? (
-            <div className="bulk-bar" role="toolbar" aria-label="Selected songs">
-              <strong>{checked.size} selected</strong>
-              <button type="button" onClick={() => props.onPlayNext(bulkIds)}><ListStart size={13} />Play next</button>
-              <button type="button" onClick={() => props.onAddToQueue(bulkIds)}><ListEnd size={13} />Queue</button>
-              <button type="button" onClick={() => props.onToggleFavorite(bulkIds)}><Heart size={13} />Favorite</button>
-              <button type="button" onClick={(event) => {
-                const rect = event.currentTarget.getBoundingClientRect();
-                setMenu({x: rect.left, y: rect.bottom + 4, ids: bulkIds, openPlaylists: true});
-              }}><ListPlus size={13} />Playlist…</button>
-              <button type="button" className="danger" onClick={() => props.onRemoveMany(bulkIds)}><Trash2 size={13} />Remove</button>
-              <button type="button" className="bulk-clear" onClick={clearSelection} aria-label="Clear selection"><X size={14} /></button>
-            </div>
+          <h2>{empty.title}</h2>
+          <p>{empty.text}</p>
+          {!tracks.length ? (
+            <button type="button" className="primary-button" disabled={props.importing} onClick={props.onImportFiles}><Plus size={16} />Add music</button>
           ) : null}
-          <VirtualTrackList
-            {...props}
-            tracks={detailTracks || filtered}
-            sort={props.sort}
-            direction={sortDirection}
-            onSort={handleSort}
-            checkedIds={checked}
-            onRowSelect={handleRowSelect}
-            onRowContext={handleRowContext}
-          />
-        </>
-      ) : (
+        </div>
+      ) : tiles ? (
         <div className="collection-grid custom-scroll">
-          {groups.map(([name, tracks]) => {
-            const cover = tracks.find((track) => !track.coverUrl.includes("music-note.")) || tracks[0];
-            const duration = tracks.reduce((total, track) => total + track.duration, 0);
+          {groups.map((group) => {
+            const cover = group.tracks.find((track) => isRealCover(track.coverUrl));
+            const artists = mode === "albums" ? [...new Set(group.tracks.map((track) => track.artist))] : [];
             return (
               <button
                 type="button"
-                className="collection-tile"
-                key={name}
-                onClick={() => setCollection({kind: props.mode === "albums" ? "album" : "artist", name})}
+                className={`collection-tile ${mode}`}
+                key={group.key}
+                onClick={() => props.onCollection({kind: mode === "albums" ? "album" : "artist", name: group.name})}
               >
                 <span className="collection-art">
-                  {cover ? <CoverImage src={cover.coverUrl} seed={name} loading="lazy" /> : props.mode === "albums" ? <Album /> : <UserRound />}
+                  {cover ? <CoverImage src={cover.coverUrl} seed={group.key} loading="lazy" /> : mode === "albums" ? <Album /> : <UserRound />}
                 </span>
-                <strong>{name}</strong>
-                <small>{tracks.length} tracks <Clock3 size={11} /> {formatTime(duration)}</small>
+                <strong title={group.name}>{group.name}</strong>
+                {artists.length ? <span className="collection-artist">{artists.length > 1 ? "Several artists" : artists[0]}</span> : null}
+                <small>{plural(group.tracks.length, "song")} <Clock3 size={12} /> {formatTotalDuration(total(group.tracks))}</small>
               </button>
             );
           })}
         </div>
+      ) : (
+        <>
+          {selection.length ? (
+            <div className="bulk-bar" role="toolbar" aria-label="Selected songs">
+              <strong>{selection.length} selected</strong>
+              <button type="button" onClick={() => props.onPlayNext(selection)}><ListStart size={14} />Play next</button>
+              <button type="button" onClick={() => props.onAddToQueue(selection)}><ListEnd size={14} />Add to queue</button>
+              <button type="button" onClick={() => props.onToggleFavorite(selection)}><Heart size={14} />Favorite</button>
+              <button type="button" onClick={(event) => actions?.openTrackMenu(selection, event, {playlists: true})}><ListPlus size={14} />Playlist…</button>
+              <button type="button" onClick={() => actions?.editDetails(selection)}><PencilLine size={14} />Edit…</button>
+              <button type="button" className="danger" onClick={() => props.onRemove(selection)}><Trash2 size={14} />Remove…</button>
+              <button type="button" className="bulk-clear" onClick={clearSelection} aria-label="Clear selection"><X size={15} /></button>
+            </div>
+          ) : null}
+          <TrackTable
+            key={collectionId || filter}
+            tracks={shown}
+            selectedId={props.selectedId}
+            checkedIds={checked}
+            favoriteIds={favoriteIds}
+            sort={sort}
+            direction={direction}
+            onSort={props.onSort}
+            onActivate={activate}
+            onContext={openMenu}
+            onToggleFavorite={props.onToggleFavorite}
+            onRemove={props.onRemove}
+          />
+        </>
       )}
-      {menu ? (
-        <TrackContextMenu
-          key={`${menu.x}-${menu.y}-${menu.ids.length}-${menu.openPlaylists ? 1 : 0}`}
-          menu={menu}
-          tracksById={tracksById}
-          playlists={props.playlists}
-          favoriteIds={props.favoriteIds}
-          canReveal={props.canReveal}
-          onClose={() => setMenu(null)}
-          onPlay={props.onPlay}
-          onPlayNext={props.onPlayNext}
-          onAddToQueue={props.onAddToQueue}
-          onToggleFavorite={props.onToggleFavorite}
-          onAddToPlaylist={props.onAddManyToPlaylist}
-          onReveal={props.onReveal}
-          onRemove={props.onRemoveMany}
-        />
-      ) : null}
     </section>
   );
-}
+});

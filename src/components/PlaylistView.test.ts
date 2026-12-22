@@ -10,7 +10,7 @@ const makeTrack = (id: string, title: string, artist: string, album: string, dur
   folder: "",
   mediaUrl: "",
   coverUrl: "/music-note.svg",
-  waveformUrl: "",
+
   title,
   artist,
   album,

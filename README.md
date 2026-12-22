@@ -1,6 +1,6 @@
 # Prismatic
 
-A lightweight music player for **Windows** and **macOS**. Built for everyday listening first — clean library, solid queue, and a cinematic Now Playing view when you want it. Transfer playlists offline with **Export zip** / **Import zip**.
+Prismatic is a desktop music player for Windows and macOS with a local library, headphone correction, playlist transfer and video export.
 
 <p align="center">
   <img src="docs/screenshots/library.jpg" alt="Prismatic library" width="900" />
@@ -9,7 +9,10 @@ A lightweight music player for **Windows** and **macOS**. Built for everyday lis
 ## Highlights
 
 - **Fast library** — songs, albums, artists, search, sort, favorites, recent, virtualized rows, right-click menu and multi-select
-- **Full backup & restore** — one zip with your audio, playlists, title edits and settings; restores merge and skip what you already have
+- **Audio analysis** — estimated bandwidth score, integrated loudness, peak level and spectral distribution
+- **Sound enhancement** — library-relative loudness matching, automatic headphone selection on Windows, AutoEQ import, ten-band EQ, optional crossfeed and a look-ahead limiter. Holding `C` compares the original at a matched level. The `E` key toggles processing.
+- **Library editing** — individual or batch title, artist and album edits, optional file tagging, artwork search and cropping
+- **Backup and restore** — a ZIP archive of audio files, playlists, metadata edits and settings
 - **Persistent player** — keeps going while you browse, minimize, or switch tabs; resumes the last track and position after a restart
 - **Queue you control** — shuffle, repeat, drag to reorder, play next
 - **Speed & sleep timer** — 0.5×–2× with pitch preserved; fade out after 15/30/60 minutes or at the end of the track

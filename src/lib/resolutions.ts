@@ -19,24 +19,9 @@ export function buildRenderSettings(
   };
 }
 
-/** "Under tale" → "Under_tale_Visuals.webm" */
-export function visualsFileName(title: string) {
-  const base = title
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 72) || "Track";
-  return `${base}_Visuals.webm`;
-}
-
-/** Playlist name → single merged export filename */
-export function playlistVisualsFileName(playlistName: string) {
-  const base = playlistName
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 64) || "Playlist";
-  return `${base}_Playlist_Visuals.webm`;
+/** File name for an export; every script is kept, only reserved characters are replaced. */
+export function visualsFileName(title: string, fallback = "Track") {
+  const base = [...title.normalize("NFC").replace(/[<>:"/\\|?*\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim()]
+    .slice(0, 80).join("").replace(/[. ]+$/, "") || fallback;
+  return `${base} - Visuals.webm`;
 }

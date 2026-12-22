@@ -3,14 +3,19 @@ import {
   createQueue,
   clearUpcoming,
   currentId,
+  enqueueLast,
   enqueueNext,
   getUpcomingIds,
   getUpcomingQueue,
   onTrackEnded,
+  jumpToIndex,
   pruneQueueToTrackIds,
+  removeFromQueue,
   removeTrackFromQueue,
   reorderQueue,
   setRepeat,
+  setShuffle,
+  skipNext,
   skipPrev,
   syncQueueToTrackIds,
 } from "./playbackQueue";
@@ -48,12 +53,76 @@ describe("playback queue", () => {
     expect(enqueueNext(queue, "c").order).toEqual(["a", "c", "b"]);
   });
 
-  it("preserves the current track when play-next repositions an earlier item", () => {
+  it("plays an earlier song again when it is queued", () => {
     const queue = createQueue(["a", "b", "c"], {startId: "b"});
     const next = enqueueNext(queue, "a");
-    expect(next.order).toEqual(["b", "a", "c"]);
-    expect(next.index).toBe(0);
     expect(currentId(next)).toBe("b");
+    expect(getUpcomingIds(next)).toEqual(["a", "c"]);
+  });
+
+  it("queues songs in order after the current one, including repeats", () => {
+    let queue = createQueue(["a", "b", "c", "d"], {startId: "a"});
+    queue = enqueueLast(queue, "d");
+    queue = enqueueLast(queue, ["a", "d"]);
+    expect(getUpcomingIds(queue)).toEqual(["d", "a", "d", "b", "c"]);
+    queue = enqueueNext(queue, ["b", "c"]);
+    expect(getUpcomingIds(queue)).toEqual(["b", "c", "d", "a", "d"]);
+    expect(getUpcomingQueue(queue).every((item) => item.queued)).toBe(true);
+  });
+
+  it("plays queued songs once and leaves them out of the next pass", () => {
+    let queue = enqueueLast(setRepeat(createQueue(["a", "b"], {startId: "b"}), "all"), ["b", "x"]);
+    const played: string[] = [];
+    for (let step = 0; step < 5; step += 1) {
+      const result = onTrackEnded(queue);
+      queue = result.queue;
+      played.push(result.trackId!);
+    }
+    expect(played).toEqual(["b", "x", "a", "b", "a"]);
+    expect(queue.queued).toBe(0);
+  });
+
+  it("repeats a single song with repeat-all", () => {
+    const queue = setRepeat(createQueue(["a"]), "all");
+    expect(onTrackEnded(queue).trackId).toBe("a");
+    expect(getUpcomingIds(queue)).toEqual(["a"]);
+  });
+
+  it("stops at the end of a list without repeat", () => {
+    const queue = createQueue(["a", "b"], {startId: "b"});
+    expect(onTrackEnded(queue).trackId).toBeNull();
+    expect(skipNext(queue).trackId).toBeNull();
+  });
+
+  it("removes and moves one copy of a repeated song", () => {
+    const queue = enqueueLast(createQueue(["a", "b", "c"], {startId: "a"}), ["a", "a"]);
+    const removed = removeFromQueue(queue, 1);
+    expect(removed.order).toEqual(["a", "a", "b", "c"]);
+    expect(removed).toMatchObject({index: 0, queued: 1});
+    const moved = reorderQueue(removed, 0, 3);
+    expect(moved).toMatchObject({order: ["a", "b", "c", "a"], index: 3});
+  });
+
+  it("keeps queued songs next when jumping or changing shuffle", () => {
+    const queue = enqueueLast(createQueue(["a", "b", "c", "d"], {startId: "a"}), "x");
+    const jumped = jumpToIndex(queue, 3);
+    expect(currentId(jumped)).toBe("c");
+    expect(getUpcomingIds(jumped)).toEqual(["x", "d"]);
+    const shuffled = setShuffle(jumped, true);
+    expect(getUpcomingIds(shuffled)[0]).toBe("x");
+    const restored = setShuffle(shuffled, false);
+    expect(restored.order).toEqual(["a", "b", "c", "x", "d"]);
+    expect(currentId(restored)).toBe("c");
+  });
+
+  it("keeps queued songs from outside a playlist when the playlist is edited", () => {
+    const source = {kind: "playlist" as const, playlistId: "mix", name: "Mix"};
+    let queue = enqueueLast(createQueue(["a", "b"], {startId: "a", source}), "x");
+    queue = syncQueueToTrackIds(queue, ["a", "c", "b"], source, ["a", "b", "c", "x"]);
+    expect(getUpcomingIds(queue)).toEqual(["x", "c", "b"]);
+    const playing = onTrackEnded(queue).queue;
+    expect(currentId(syncQueueToTrackIds(playing, ["b", "a"], source, ["a", "b", "x"]))).toBe("x");
+    expect(syncQueueToTrackIds(queue, ["a", "b"], source, ["a", "b"]).order).toEqual(["a", "b"]);
   });
 
   it("advances, repeats one, and wraps repeat-all", () => {
@@ -95,9 +164,9 @@ describe("playback queue", () => {
     const middle = createQueue(["a", "b", "c"], {startId: "b"});
     expect(getUpcomingIds(middle)).toEqual(["c"]);
     expect(getUpcomingQueue(setRepeat(middle, "all"))).toEqual([
-      {id: "c", index: 2, cycle: 0},
-      {id: "a", index: 0, cycle: 1},
-      {id: "b", index: 1, cycle: 1},
+      {id: "c", index: 2, cycle: 0, queued: false},
+      {id: "a", index: 0, cycle: 1, queued: false},
+      {id: "b", index: 1, cycle: 1, queued: false},
     ]);
     expect(getUpcomingIds(setRepeat(middle, "one"))).toEqual(["b"]);
 
@@ -153,7 +222,7 @@ describe("playback queue", () => {
       startId: "a",
       source: {kind: "playlist", playlistId: "mix", name: "Mix"},
     });
-    const removed = removeTrackFromQueue(queue, "b");
+    const removed = removeFromQueue(queue, 1);
     const refreshed = syncQueueToTrackIds(removed, ["a", "b", "c"], queue.source);
     expect(refreshed.order).toEqual(["a", "c"]);
 

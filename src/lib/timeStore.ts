@@ -1,29 +1,11 @@
-import {useSyncExternalStore} from "react";
+import {createValueStore} from "./valueStore";
 
-/**
- * Playback position lives outside React state. `timeupdate` fires ~4 times a
- * second; keeping the value in App state re-rendered the whole tree on every
- * tick. Only components that call `useCurrentTime` re-render now.
- */
-let value = 0;
-const listeners = new Set<() => void>();
+const store = createValueStore(0);
 
+/** Playback position in seconds, updated about four times a second. */
 export const timeStore = {
-  get: () => value,
-  set(next: number) {
-    const safe = Number.isFinite(next) ? next : 0;
-    if (safe === value) return;
-    value = safe;
-    listeners.forEach((listener) => listener());
-  },
-  subscribe(listener: () => void) {
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  },
+  get: store.get,
+  set: (next: number) => store.set(Number.isFinite(next) ? next : 0),
 };
 
-export function useCurrentTime(): number {
-  return useSyncExternalStore(timeStore.subscribe, timeStore.get);
-}
+export const useCurrentTime = store.useValue;

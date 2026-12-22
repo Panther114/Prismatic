@@ -1,4 +1,4 @@
-import {mkdtemp, mkdir, readFile, rm, writeFile} from "node:fs/promises";
+import {mkdtemp, mkdir, readdir, readFile, rm, writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {afterEach, describe, expect, it} from "vitest";
@@ -47,9 +47,26 @@ describe("library deletion safety", () => {
     try {
       const track = (await library.list()).find((item) => item.sourceId !== "music");
       expect(track).toBeTruthy();
-      await library.remove(track!.id, {deleteFile: true});
+      expect((await library.remove([track!.id])).removed).toEqual([track!.id]);
       expect(await readFile(path.join(external, "external.wav"))).toHaveLength(46);
       expect((await library.list()).some((item) => item.id === track!.id)).toBe(false);
+    } finally {
+      library.dispose();
+    }
+  });
+
+  it("sets removed library files aside and accepts the same file again", async () => {
+    const {library, managed} = await fixture();
+    try {
+      const track = (await library.list()).find((item) => item.sourceId === "music")!;
+      await library.update([track.id], {album: "New album"});
+      expect((await library.list()).find((item) => item.id === track.id)?.album).toBe("New album");
+      await library.remove([track.id]);
+      await expect(readFile(path.join(managed, "managed.wav"))).rejects.toThrow();
+      expect(await readdir(path.join(managed, "..", "state", "removed"))).toHaveLength(1);
+      await writeFile(path.join(managed, "managed.wav"), silentWav());
+      await library.noteImportedFiles(["managed.wav"]);
+      expect((await library.list()).some((item) => item.id === track.id)).toBe(true);
     } finally {
       library.dispose();
     }

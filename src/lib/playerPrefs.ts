@@ -1,5 +1,7 @@
-import type {PlayerPrefs, RepeatMode} from "../types";
+import type {LibrarySort, PlayerPrefs, RepeatMode} from "../types";
 import {api} from "../api";
+import {DEFAULT_ENHANCER, normalizeEnhancer} from "./enhancerSettings";
+import {gainToVolume} from "./loudness";
 
 const KEY = "prismatic.playerPrefs";
 
@@ -13,17 +15,19 @@ export function normalizeRate(value: unknown): number {
 }
 
 const defaults: PlayerPrefs = {
-  schemaVersion: 3,
+  schemaVersion: 4,
   shuffle: false,
   repeat: "off",
   volume: 0.86,
   muted: false,
   playbackRate: 1,
-  visualizerQuality: "low",
+  visualizerQuality: "high",
   resumeBehavior: "position",
   libraryMode: "songs",
   librarySort: "title",
   compactPlayer: false,
+  librarySortDirection: "asc",
+  enhancer: DEFAULT_ENHANCER,
 };
 
 function parseRepeat(value: unknown): RepeatMode {
@@ -31,27 +35,38 @@ function parseRepeat(value: unknown): RepeatMode {
   return "off";
 }
 
-function normalize(raw: Partial<PlayerPrefs> | null | undefined): PlayerPrefs {
-  const volume = typeof raw?.volume === "number" && Number.isFinite(raw.volume)
+function parseSort(value: unknown): LibrarySort {
+  // "bitrate" was the pre-2.3 name of the quality column.
+  if (value === "bitrate") return "quality";
+  if (value === "artist" || value === "album" || value === "quality" || value === "duration") return value;
+  return "title";
+}
+
+export function normalize(raw: Partial<PlayerPrefs> | null | undefined): PlayerPrefs {
+  const version = raw?.schemaVersion ?? 0;
+  const stored = typeof raw?.volume === "number" && Number.isFinite(raw.volume)
     ? Math.min(1, Math.max(0, raw.volume))
-    : defaults.volume;
+    : null;
+  // Before schema 4 the slider was linear: keep the same loudness, not the same position.
+  const volume = stored === null ? defaults.volume : version < 4 ? gainToVolume(stored) : stored;
   // Before schema 3 resumeBehavior had no UI and always held the "track"
   // default, so it carries no user choice: adopt the new default.
-  const legacy = !raw?.schemaVersion || raw.schemaVersion < 3;
+  const legacy = version < 3;
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     shuffle: Boolean(raw?.shuffle),
     repeat: parseRepeat(raw?.repeat),
     volume,
     muted: Boolean(raw?.muted),
     playbackRate: normalizeRate(raw?.playbackRate),
-    visualizerQuality: raw?.visualizerQuality === "high" ? "high" : "low",
+    // The "low" setting had no control before schema 4.
+    visualizerQuality: version >= 4 && raw?.visualizerQuality === "low" ? "low" : "high",
     resumeBehavior: legacy ? "position" : raw?.resumeBehavior === "track" ? "track" : "position",
     libraryMode: raw?.libraryMode === "albums" || raw?.libraryMode === "artists" ? raw.libraryMode : "songs",
-    librarySort: raw?.librarySort === "artist" || raw?.librarySort === "album" || raw?.librarySort === "bitrate" || raw?.librarySort === "duration"
-      ? raw.librarySort
-      : "title",
+    librarySort: parseSort(raw?.librarySort),
     compactPlayer: Boolean(raw?.compactPlayer),
+    librarySortDirection: raw?.librarySortDirection === "desc" ? "desc" : "asc",
+    enhancer: normalizeEnhancer(raw?.enhancer),
   };
 }
 

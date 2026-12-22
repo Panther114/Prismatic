@@ -7,7 +7,6 @@ export type Track = {
   folder: string;
   mediaUrl: string;
   coverUrl: string;
-  waveformUrl: string;
   title: string;
   artist: string;
   album: string;

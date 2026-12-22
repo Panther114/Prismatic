@@ -1,3 +1,5 @@
+import type {EnhancerSettings} from "./lib/enhancerSettings";
+
 export type Track = {
   id: string;
   sourceId: string;
@@ -6,18 +8,46 @@ export type Track = {
   folder: string;
   mediaUrl: string;
   coverUrl: string;
-  waveformUrl: string;
   title: string;
   artist: string;
   album: string;
   duration: number;
   bitrate: number | null;
   format: string;
+  /** Measured quality and loudness (desktop only; null until analyzed). */
+  quality?: TrackQuality | null;
+  /** Artwork was set in Prismatic (desktop); "Restore original cover" removes it. */
+  customCover?: boolean;
   /** Absolute file path on desktop; used for "Show in folder". */
   mediaPath?: string;
   /** Present when the track lives only in the browser (cloud / client mode). */
   clientOnly?: boolean;
+  /** The analyzer cannot decode this file. */
+  unmeasurable?: boolean;
+  /** When the file joined the library (ms since the epoch); 0 or absent when unknown. */
+  addedAt?: number;
+  /** Opened from outside the library without being copied into it. */
+  external?: boolean;
 };
+
+export type QualityGrade = "excellent" | "high" | "good" | "fair" | "low";
+
+/** Measured by the desktop analyzer from the decoded audio, not the container bitrate. */
+export type TrackQuality = {
+  /** 0–100 integer; 100 means no encoder low-pass was found. */
+  score: number;
+  grade: QualityGrade;
+  /** Encoder low-pass frequency in Hz; 0 when the audio is full-band. */
+  cutoffHz: number;
+  /** Integrated loudness, LUFS. */
+  loudness: number;
+  peakDb: number;
+  /** Share of the perceived loudness in 30 third-octave bands from 25 Hz to 20 kHz. */
+  bands?: number[];
+};
+
+/** Fields to change; absent fields keep their value. */
+export type TrackEdit = {title?: string; artist?: string; album?: string};
 
 export type WatchFolder = {
   id: string;
@@ -36,29 +66,28 @@ export type RenderSettings = {
 
 export type RenderJob = {
   id: string;
-  trackId: string;
-  trackTitle: string;
+  title: string;
   settings: RenderSettings;
-  status: "queued" | "analyzing" | "rendering" | "complete" | "failed" | "cancelled";
+  status: "rendering" | "complete" | "failed" | "cancelled";
   stage: string;
+  /** 0–100 */
   progress: number;
-  createdAt: string;
-  outputs: Array<{fileName: string; url: string}>;
-  error?: string;
-  log: string[];
+  /** A file path on desktop, a download link in the browser. */
+  output?: {fileName: string; path?: string; url?: string};
 };
 
-export type SavedRender = {fileName: string; url: string};
-/** play = listen + live visuals; studio = export + render history (former visualize+renders) */
-export type View = "library" | "playlists" | "play" | "import" | "studio" | "settings";
+/** play = Now Playing; sound = enhancer; studio = video export */
+export type View = "library" | "playlists" | "play" | "sound" | "studio" | "settings";
 export type LibraryMode = "songs" | "albums" | "artists";
 /** Fields exposed by the library table's sortable column headers. */
-export type LibrarySort = "title" | "artist" | "album" | "bitrate" | "duration";
+export type LibrarySort = "title" | "artist" | "album" | "quality" | "duration";
 
 export type Playlist = {
   id: string;
   name: string;
   trackIds: string[];
+  /** The built-in favorites list, whatever it is called. */
+  kind?: "favorites" | "regular";
   createdAt: string;
   updatedAt: string;
 };
@@ -66,9 +95,10 @@ export type Playlist = {
 export type RepeatMode = "off" | "all" | "one";
 
 export type PlayerPrefs = {
-  schemaVersion?: 2 | 3;
+  schemaVersion?: 2 | 3 | 4;
   shuffle: boolean;
   repeat: RepeatMode;
+  /** Slider position 0–1; before schema 4 this was the amplitude. */
   volume: number;
   muted: boolean;
   /** 0.5–2; pitch is preserved. */
@@ -79,8 +109,12 @@ export type PlayerPrefs = {
   libraryMode?: LibraryMode;
   librarySort?: LibrarySort;
   compactPlayer?: boolean;
+  librarySortDirection?: "asc" | "desc";
+  enhancer?: EnhancerSettings;
 };
 
 export type QueueSource =
   | {kind: "library"}
+  /** A fixed list: an artist, an album, a search result or a selection. */
+  | {kind: "list"; name: string}
   | {kind: "playlist"; playlistId: string; name: string};

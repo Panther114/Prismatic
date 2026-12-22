@@ -215,16 +215,6 @@ if (localFeatures) {
     }
   });
 
-  app.get("/api/tracks/:id/waveform", async (request, response, next) => {
-    try {
-      const track = await library.get(request.params.id);
-      if (!track) return response.status(404).end();
-      response.set("Cache-Control", "public, max-age=3600").json(await library.waveform(track));
-    } catch (error) {
-      next(error);
-    }
-  });
-
   app.post("/api/import", upload.array("audio", 200), async (request, response, next) => {
     try {
       const files = (request.files as Express.Multer.File[] | undefined) || [];
@@ -285,23 +275,27 @@ if (localFeatures) {
     }
   });
 
-  app.patch("/api/tracks/:id", async (request, response, next) => {
+  const trackIds = (value: unknown) => (Array.isArray(value) ? value.map(String).slice(0, 10_000) : []);
+  const optionalText = (value: unknown) => (value === undefined ? undefined : String(value).slice(0, 1000));
+
+  app.patch("/api/tracks", async (request, response, next) => {
     try {
-      const track = await library.update(request.params.id, {title: request.body.title, artist: request.body.artist});
-      if (!track) return response.status(404).json({error: "Track not found"});
-      response.json(track);
+      const tracks = await library.update(trackIds(request.body?.ids), {
+        title: optionalText(request.body?.title),
+        artist: optionalText(request.body?.artist),
+        album: optionalText(request.body?.album),
+      });
+      response.json({tracks, failed: []});
     } catch (error) {
       next(error);
     }
   });
 
-  app.delete("/api/tracks/:id", async (request, response, next) => {
+  app.delete("/api/tracks", async (request, response, next) => {
     try {
-      const deleteFile = String(request.query.deleteFile ?? "0") === "1";
-      const ok = await library.remove(request.params.id, {deleteFile});
-      if (!ok) return response.status(404).json({error: "Track not found"});
-      await playlists.stripTrack(request.params.id);
-      response.json(await library.list());
+      const {removed, failed} = await library.remove(trackIds(request.body?.ids));
+      await playlists.stripTracks(removed);
+      response.json({tracks: await library.list(), removed, failed});
     } catch (error) {
       next(error);
     }
@@ -334,7 +328,7 @@ if (localFeatures) {
     try {
       const name = String(request.body?.name || "New playlist");
       const trackIds = Array.isArray(request.body?.trackIds) ? request.body.trackIds.map(String) : [];
-      response.status(201).json(await playlists.create({name, trackIds}));
+      response.status(201).json(await playlists.create({name, trackIds, kind: request.body?.kind}));
     } catch (error) {
       next(error);
     }
@@ -348,6 +342,7 @@ if (localFeatures) {
       const updated = await playlists.update(request.params.id, {
         name: request.body?.name,
         trackIds: request.body?.trackIds,
+        kind: request.body?.kind,
       });
       if (!updated) return response.status(404).json({error: "Playlist not found"});
       response.json(updated);
