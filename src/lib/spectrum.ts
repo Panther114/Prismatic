@@ -37,7 +37,8 @@ export function follow(current: Float32Array, target: Float32Array, seconds: num
   const rise = 1 - Math.exp(-seconds / 0.03);
   const fall = 1 - Math.exp(-seconds / 0.16);
   for (let i = 0; i < current.length; i += 1) {
-    current[i] += (target[i] - current[i]) * (target[i] > current[i] ? rise : fall);
+    // Never below zero: later steps raise the value to a fractional power.
+    current[i] = Math.max(0, current[i] + (target[i] - current[i]) * (target[i] > current[i] ? rise : fall));
   }
 }
 

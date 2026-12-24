@@ -86,7 +86,7 @@ export function UpdateDialog({forceOpen = false, onClose}: Props) {
               {snap.phase === "downloading" && "Downloading update"}
               {snap.phase === "installing" && "Installing update"}
               {snap.phase === "ready" && "Restarting…"}
-              {snap.phase === "up-to-date" && "You're up to date"}
+              {snap.phase === "up-to-date" && "Prismatic is up to date"}
               {snap.phase === "error" && "Update check failed"}
               {snap.phase === "idle" && "Software update"}
             </h2>
@@ -107,11 +107,11 @@ export function UpdateDialog({forceOpen = false, onClose}: Props) {
             </p>
             {snap.notes ? (
               <div className="update-notes">
-                <strong>What's new</strong>
+                <strong>Changes</strong>
                 <pre>{snap.notes}</pre>
               </div>
             ) : (
-              <p>A newer version of Prismatic is ready. Your library and settings stay on this PC.</p>
+              <p>A newer version of Prismatic is available. The library and the settings are kept.</p>
             )}
           </>
         )}

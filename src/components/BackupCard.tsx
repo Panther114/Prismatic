@@ -55,7 +55,7 @@ export function BackupCard({onRestored, onError}: Props) {
         <Archive size={15} />
         <div>
           <strong>Backup &amp; restore</strong>
-          <span>One zip with your whole library: audio, playlists, title edits and settings. Restoring merges and skips audio you already have.</span>
+          <span>One ZIP file with the whole library: audio, playlists, edited details, lyrics and settings. Restoring adds to the library and skips songs that are already present.</span>
         </div>
       </div>
       <div className="backup-options">

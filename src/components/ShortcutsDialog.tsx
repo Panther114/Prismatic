@@ -35,7 +35,7 @@ export function ShortcutsDialog({onClose}: {onClose: () => void}) {
               </dl>
             </section>
           ))}
-          <p className="save-hint">Press 0–9 to jump to 0–90% of the track.</p>
+          <p className="save-hint">The digits 0–9 jump to 0–90% of the song.</p>
         </div>
       </div>
     </div>

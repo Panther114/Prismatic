@@ -61,7 +61,7 @@ export function PlayerOptions({rate, sleep, onRate, onSleep}: Props) {
         {rate !== 1 && <span className="rate-badge">{formatRate(rate)}</span>}
       </button>
       {open && (
-        <div className="options-popover" role="menu" aria-label="Playback options">
+        <div className="options-popover" role="group" aria-label="Playback options">
           <div className="options-title">Speed</div>
           <div className="rate-row">
             <button type="button" onClick={() => nudge(-0.05)} disabled={rate <= MIN_RATE} aria-label="Slower"><Minus size={12} /></button>
@@ -74,7 +74,7 @@ export function PlayerOptions({rate, sleep, onRate, onSleep}: Props) {
             ))}
           </div>
           <div className="options-title">Sleep timer</div>
-          <div className="chip-row">
+          <div className="chip-row sleep">
             <button type="button" className={sleep === null ? "on" : ""} onClick={() => onSleep(null)}>Off</button>
             {SLEEP_PRESETS.map((minutes) => (
               <button type="button" key={minutes} onClick={() => onSleep({type: "timer", endsAt: Date.now() + minutes * 60_000})}>{minutes} min</button>

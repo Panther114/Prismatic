@@ -480,6 +480,15 @@ export function usePlayer({tracks, tracksById, playlists, ready, prefs, visualiz
     timeStore.set(target);
   });
 
+  /** Position of what is audible now; wireless headphones play about 0.2 s behind the element. */
+  const audiblePosition = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return 0;
+    const context = graph.current?.context;
+    const latency = audio.paused || !context ? 0 : (context.outputLatency || 0) + (context.baseLatency || 0);
+    return Math.max(0, audio.currentTime - Math.min(0.6, latency) * audio.playbackRate);
+  }, []);
+
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
     const session = navigator.mediaSession;
@@ -564,6 +573,7 @@ export function usePlayer({tracks, tracksById, playlists, ready, prefs, visualiz
     next,
     previous,
     seekTo,
+    audiblePosition,
   };
 }
 

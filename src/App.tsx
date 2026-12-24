@@ -1,7 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import {Menu} from "lucide-react";
 import {api, isTauri, removalDestination} from "./api";
-import type {View, Playlist, Track} from "./types";
+import type {LyricsPrefs, View, Playlist, Track} from "./types";
 import {Sidebar} from "./components/Sidebar";
 import {LibraryView} from "./components/LibraryView";
 import {PlaylistView} from "./components/PlaylistView";
@@ -17,6 +17,7 @@ import {SoundView} from "./components/SoundView";
 import {StudioView} from "./components/StudioView";
 import {DropOverlay} from "./components/DropOverlay";
 import {ShortcutsDialog} from "./components/ShortcutsDialog";
+import {LyricsDialog} from "./components/LyricsDialog";
 import {UpdateDialog} from "./components/UpdateDialog";
 import {ToastHost} from "./components/ToastHost";
 import {ConfirmDialog, type Confirmation} from "./components/Dialog";
@@ -27,6 +28,8 @@ import {usePrefs} from "./hooks/usePrefs";
 import {useLibrary} from "./hooks/useLibrary";
 import {usePlayer} from "./hooks/usePlayer";
 import {useEvent} from "./hooks/useEvent";
+import {useLyrics} from "./hooks/useLyrics";
+import {useSongDetails} from "./hooks/useSongDetails";
 import {useExports} from "./hooks/useExports";
 import {useExternalFiles} from "./hooks/useExternalFiles";
 import {TrackActionsContext, type TrackActions} from "./lib/trackActions";
@@ -38,7 +41,7 @@ import {loadRecent, pushRecent, saveRecent} from "./lib/history";
 import {toast} from "./lib/toast";
 import {errorText, plural} from "./lib/errors";
 import {resolveShortcut, digitSeekRatio} from "./lib/shortcuts";
-import {normalizeRate} from "./lib/playerPrefs";
+import {DEFAULT_LYRICS, normalizeRate} from "./lib/playerPrefs";
 import {timeStore} from "./lib/timeStore";
 import {
   clearUpcoming,
@@ -70,6 +73,22 @@ export default function App() {
   });
   const {queue, track, playing} = player;
   const exports = useExports();
+  const lyricsPrefs = prefs.lyrics ?? DEFAULT_LYRICS;
+  const patchLyrics = useEvent((change: Partial<LyricsPrefs>) => patch({lyrics: {...lyricsPrefs, ...change}}));
+  const lyrics = useLyrics({
+    track,
+    next: tracksById.get(queue.order[queue.index + 1] ?? ""),
+    playing,
+    online: ready && lyricsPrefs.auto,
+  });
+  useSongDetails({
+    tracks,
+    ready,
+    enabled: prefs.autoDetails !== false,
+    lyrics: lyricsPrefs.auto,
+    onTracks: library.mergeTracks,
+  });
+  const [choosingLyrics, setChoosingLyrics] = useState(false);
   const enhancer = prefs.enhancer ?? DEFAULT_ENHANCER;
   const [recent, setRecent] = useState(loadRecent);
   const [query, setQuery] = useState("");
@@ -247,12 +266,21 @@ export default function App() {
   const mute = () => patch({muted: !prefs.muted});
   const volume = (value: number) => patch({volume: Math.min(1, Math.max(0, value)), muted: false});
   const rate = (value: number) => patch({playbackRate: normalizeRate(value)});
+  const toggleLyrics = () => {
+    if (view === "play") patchLyrics({shown: !lyricsPrefs.shown});
+    else {
+      patchLyrics({shown: true});
+      navigate("play");
+    }
+  };
   const toggleQueue = () => setQueueOpen((v) => !v);
   const keydown = useEvent((e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing || document.querySelector('[role="dialog"],[role="menu"]')) return;
     const target = e.target as HTMLElement;
-    if (target.isContentEditable || target.closest("input:not([type=range]),textarea,select")) return;
-    if (target.matches("input[type=range]") && e.key.startsWith("Arrow")) return;
+    if (target.isContentEditable || target.closest("input:not([type=range],[type=checkbox]),textarea,select")) return;
+    // Focused controls keep only the keys they use themselves.
+    if (target.matches("input[type=range]") && /^(Arrow|Home|End|Page)/.test(e.key)) return;
+    if (target.matches("input[type=checkbox]") && e.code === "Space") return;
     const digit = digitSeekRatio(e);
     if (digit !== null && track) {
       e.preventDefault();
@@ -304,6 +332,9 @@ export default function App() {
         break;
       case "queue":
         toggleQueue();
+        break;
+      case "lyrics":
+        if (track) toggleLyrics();
         break;
       case "search":
         navigate("library");
@@ -387,7 +418,7 @@ export default function App() {
             setOpenId(id);
             navigate("playlists");
           }}
-          onPlayPlaylist={(pl, shuffle) => playPlaylist(pl, pl.trackIds, {shuffle})}
+          onPlayPlaylist={(pl, shuffle) => playPlaylist(pl, pl.trackIds.filter((id) => tracksById.has(id)), {shuffle})}
           onCreatePlaylist={() => {
             navigate("playlists");
             setCreateRequest((v) => v + 1);
@@ -479,6 +510,12 @@ export default function App() {
               playing={playing}
               analyser={player.analyser}
               quality={prefs.visualizerQuality ?? "high"}
+              lyrics={lyrics}
+              lyricsPrefs={lyricsPrefs}
+              onLyricsPrefs={patchLyrics}
+              onChooseLyrics={() => setChoosingLyrics(true)}
+              position={player.audiblePosition}
+              onSeek={player.seekTo}
             />
           )}
           {view === "studio" && <StudioView track={track} exports={exports} cloudMode={cloudMode} />}
@@ -588,10 +625,13 @@ export default function App() {
           onToggleFavorite={() => track && library.toggleFavorites([track.id])}
           onOpenSound={() => navigate("sound")}
           onToggleQueue={toggleQueue}
+          lyricsOpen={view === "play" && lyricsPrefs.shown}
+          onToggleLyrics={toggleLyrics}
           onToggleCompact={() => patch({compactPlayer: !prefs.compactPlayer})}
         />
         <DropOverlay visible={dragging} />
         <ToastHost />
+        {choosingLyrics && track && <LyricsDialog key={track.id} track={track} lyrics={lyrics} onClose={() => setChoosingLyrics(false)} />}
         {help && <ShortcutsDialog onClose={() => setHelp(false)} />}
         <UpdateDialog forceOpen={update} onClose={() => setUpdate(false)} />
         {confirmation && <ConfirmDialog {...confirmation} onClose={() => confirm(null)} />}

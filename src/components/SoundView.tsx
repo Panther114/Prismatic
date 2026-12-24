@@ -1,4 +1,4 @@
-import {AudioLines, FileUp, Headphones, RotateCcw, SlidersHorizontal, Waves} from "lucide-react";
+import {Activity, AudioLines, FileUp, Headphones, RotateCcw, SlidersHorizontal, Waves} from "lucide-react";
 import {memo, useMemo, useRef, type CSSProperties} from "react";
 import {
   activeHeadphones, allFilters, CHARACTERS, EQUALIZER_FREQUENCIES, EQUALIZER_RANGE_DB, filterGroups, type EnhancerSettings,
@@ -273,6 +273,7 @@ export const SoundView = memo(function SoundView(props: Props) {
         </section>
 
         <section className="sound-card readings" aria-label="Current song">
+          <h2><Activity size={15} />Current song</h2>
           <div className="reading"><span>Loudness of the song</span><strong>{quality ? `${quality.loudness.toFixed(1)} LUFS` : "—"}</strong></div>
           <div className="reading"><span>Highest peak</span><strong>{quality ? `${quality.peakDb.toFixed(1)} dB` : "—"}</strong></div>
           <div className="reading"><span>Level change</span><strong>{quality ? `${signed(gain) || 0} dB` : "—"}</strong></div>

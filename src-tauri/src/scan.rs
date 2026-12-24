@@ -368,12 +368,13 @@ pub fn known_ids(paths: &LibraryPaths) -> HashSet<String> {
     })
 }
 
-fn chosen(change: Option<&String>, tag: Option<&String>) -> Option<String> {
+/// The first of the values, in order of precedence, that is not empty.
+fn chosen(change: Option<&String>, tag: Option<&String>, found: Option<&String>) -> Option<String> {
     change
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .or_else(|| tag.cloned())
+        .or_else(|| tag.or(found).cloned())
 }
 
 /// All tracks, optionally including the ones hidden from the library.
@@ -393,6 +394,7 @@ fn collect(paths: &LibraryPaths, include_hidden: bool) -> Result<Vec<DesktopTrac
     let hidden: HashSet<&str> = config.hidden.iter().map(String::as_str).collect();
     let overrides: HashMap<String, Override> =
         state::load(&overrides_path(paths)).unwrap_or_default();
+    let details = details::load(paths);
     let custom_covers = covers::custom_covers(paths);
     let cover_directory = paths.state_directory.join("covers");
     let mut tracks = Vec::with_capacity(found.len());
@@ -412,14 +414,29 @@ fn collect(paths: &LibraryPaths, include_hidden: bool) -> Result<Vec<DesktopTrac
             .map(|value| format!("{}/{}", file.label, value.to_string_lossy().replace('\\', "/")))
             .unwrap_or_else(|| file.label.clone());
         let quality = analysis::cached(paths, &id, &file.path);
+        let found = details.get(&id);
+        let title = meta.title.clone().unwrap_or_else(|| name(file.path.file_stem()));
+        let corrected = found.and_then(|found| found.title_for(&title));
+        let edited = change.and_then(|c| c.title.as_ref());
+        let artist = chosen(change.and_then(|c| c.artist.as_ref()), meta.artist.as_ref(), found.and_then(|f| f.artist.as_ref()));
+        let album = chosen(change.and_then(|c| c.album.as_ref()), meta.album.as_ref(), found.and_then(|f| f.album.as_ref()));
+        let lookup = details::Lookup {
+            name: title.clone(),
+            tagged: meta.title.is_some(),
+            corrected: edited.is_some() || corrected.is_some(),
+            artist_missing: artist.is_none(),
+            album_missing: album.is_none(),
+            cover_missing: custom.is_none() && meta.cover.is_none(),
+            // A new title in the file is a reason to look again.
+            retry_at: found.filter(|found| found.name == title).map_or(0, |found| found.retry_at),
+        };
         tracks.push(DesktopTrack {
             unmeasurable: quality.is_none() && analysis::failed(paths, &id, &file.path),
-            title: chosen(change.and_then(|c| c.title.as_ref()), meta.title.as_ref())
-                .unwrap_or_else(|| name(file.path.file_stem())),
-            artist: chosen(change.and_then(|c| c.artist.as_ref()), meta.artist.as_ref())
-                .unwrap_or_else(|| "Unknown artist".into()),
-            album: chosen(change.and_then(|c| c.album.as_ref()), meta.album.as_ref())
-                .unwrap_or_default(),
+            // Unlike the other fields, a correction replaces the title in the file.
+            title: chosen(edited, corrected, None).unwrap_or(title),
+            artist: artist.unwrap_or_else(|| "Unknown artist".into()),
+            album: album.unwrap_or_default(),
+            lookup: Some(lookup),
             cover_path: custom
                 .cloned()
                 .or_else(|| meta.cover.as_ref().map(|name| cover_directory.join(name)))
@@ -472,6 +489,7 @@ pub fn external_track(paths: &LibraryPaths, path: &Path) -> DesktopTrack {
         unmeasurable: false,
         added_at: 0,
         external: true,
+        lookup: None,
         media_path: text,
         id,
     }
@@ -543,6 +561,9 @@ pub fn clean_up(paths: &LibraryPaths) {
     let known = known_ids(paths);
     remove_files(&paths.state_directory.join("covers").join("custom"), |name| {
         !known.contains(name.split('-').next().unwrap_or_default())
+    });
+    remove_files(&paths.state_directory.join("lyrics"), |name| {
+        !known.contains(name.split('.').next().unwrap_or_default())
     });
 }
 

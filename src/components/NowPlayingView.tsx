@@ -1,10 +1,12 @@
 import {Music2} from "lucide-react";
-import {memo} from "react";
+import {memo, useEffect, useState} from "react";
+import type {LyricsApi} from "../hooks/useLyrics";
 import {formatTime} from "../lib/format";
 import {useCurrentTime} from "../lib/timeStore";
 import {useTrackActions} from "../lib/trackActions";
-import type {Track} from "../types";
+import type {LyricsPrefs, Track} from "../types";
 import {CoverImage} from "./CoverImage";
+import {LyricsPanel} from "./LyricsPanel";
 import {VisualizerCanvas} from "./VisualizerCanvas";
 
 function StageProgress({duration}: {duration: number}) {
@@ -24,12 +26,26 @@ type Props = {
   playing: boolean;
   analyser: AnalyserNode | null;
   quality: "high" | "low";
+  lyrics: LyricsApi;
+  lyricsPrefs: LyricsPrefs;
+  onLyricsPrefs: (change: Partial<LyricsPrefs>) => void;
+  onChooseLyrics: () => void;
+  position: () => number;
+  onSeek: (seconds: number) => void;
 };
 
-export const NowPlayingView = memo(function NowPlayingView({track, playing, analyser, quality}: Props) {
+export const NowPlayingView = memo(function NowPlayingView(props: Props) {
+  const {track, playing, analyser, quality, lyrics, lyricsPrefs} = props;
   const actions = useTrackActions();
+  const hasText = Boolean(lyrics.record?.lyrics?.lines.length);
+  // The layout waits for the lookup, so that it does not jump between two songs with lyrics.
+  const [wide, setWide] = useState(hasText);
+  useEffect(() => {
+    if (lyrics.status !== "loading") setWide(hasText);
+  }, [lyrics.status, hasText]);
+  const layout = !track || !lyricsPrefs.shown ? "" : wide ? "with-lyrics" : "lyrics-quiet";
   return (
-    <div className="stage">
+    <div className={`stage ${layout}`}>
       <VisualizerCanvas analyser={analyser} playing={playing} quality={quality} />
       {track ? (
         <div className="disc-player" aria-label={`${track.title} by ${track.artist}`}>
@@ -57,6 +73,18 @@ export const NowPlayingView = memo(function NowPlayingView({track, playing, anal
       ) : (
         <div className="stage-empty"><Music2 size={42} /><h1>No song selected</h1></div>
       )}
+      {track && lyricsPrefs.shown ? (
+        <LyricsPanel
+          track={track}
+          playing={playing}
+          lyrics={lyrics}
+          prefs={lyricsPrefs}
+          onPrefs={props.onLyricsPrefs}
+          position={props.position}
+          onSeek={props.onSeek}
+          onChoose={props.onChooseLyrics}
+        />
+      ) : null}
     </div>
   );
 });

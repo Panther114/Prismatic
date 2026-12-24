@@ -23,8 +23,10 @@ use walkdir::{DirEntry, WalkDir};
 mod analysis;
 mod backup;
 mod covers;
+mod details;
 mod device;
 mod exports;
+mod lyrics;
 mod recycle;
 mod scan;
 mod state;
@@ -120,6 +122,8 @@ struct DesktopTrack {
     added_at: u64,
     /// Opened from elsewhere without being copied into the library.
     external: bool,
+    /// Which details the file lacks; None for songs outside the library.
+    lookup: Option<details::Lookup>,
 }
 
 #[derive(Debug, Serialize)]
@@ -582,6 +586,8 @@ fn remove_tracks_inner(paths: &LibraryPaths, ids: &[String]) -> Result<RemoveRes
         }
     }
     scan::forget(paths, &removed);
+    // Watched songs can be brought back, so their details, cover and lyrics stay.
+    let deleted = removed.clone();
     if !watched.is_empty() {
         state::update(&settings_path(paths), |config: &mut Settings| {
             for track in &watched {
@@ -594,11 +600,13 @@ fn remove_tracks_inner(paths: &LibraryPaths, ids: &[String]) -> Result<RemoveRes
         removed.extend(watched.iter().map(|track| track.id.clone()));
     }
     state::update(&overrides_path(paths), |overrides: &mut HashMap<String, Override>| {
-        overrides.retain(|id, _| !removed.contains(id));
+        overrides.retain(|id, _| !deleted.contains(id));
         Ok(())
     })?;
-    for id in &removed {
+    details::forget(paths, &deleted)?;
+    for id in &deleted {
         covers::remove_custom(paths, id);
+        lyrics::remove(paths, id);
     }
     GENERATION.fetch_add(1, Ordering::Relaxed);
     Ok(RemoveResult {
@@ -669,6 +677,10 @@ async fn clear_library(app: AppHandle) -> Result<LibraryClearResult, String> {
             Ok(())
         })?;
         state::update(&overrides_path(&paths), |all: &mut HashMap<String, Override>| {
+            all.clear();
+            Ok(())
+        })?;
+        state::update(&details::path(&paths), |all: &mut details::Store| {
             all.clear();
             Ok(())
         })?;
@@ -1388,6 +1400,13 @@ pub fn run() {
             covers::read_image_file,
             covers::set_track_cover,
             covers::reset_track_cover,
+            details::search_songs,
+            details::save_details,
+            details::discard_details,
+            lyrics::track_lyrics,
+            lyrics::save_lyrics,
+            lyrics::search_lyrics,
+            lyrics::fetch_lyrics,
             export_playlist_zip,
             import_playlist_zip,
             backup::export_library_backup,

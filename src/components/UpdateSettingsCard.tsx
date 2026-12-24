@@ -19,7 +19,7 @@ export function UpdateSettingsCard({onOpenDialog}: Props) {
           <RefreshCw size={15} />
           <div>
             <strong>Software updates</strong>
-            <span>Desktop auto-update is available in the Windows/macOS app only.</span>
+            <span>Automatic updates are part of the desktop app for Windows and macOS.</span>
           </div>
         </div>
       </section>
@@ -39,7 +39,7 @@ export function UpdateSettingsCard({onOpenDialog}: Props) {
       case "ready":
         return "Restarting…";
       case "up-to-date":
-        return "You're on the latest version";
+        return "The latest version is installed";
       case "error":
         return snap.error || "Update check failed";
       default:
@@ -73,10 +73,10 @@ export function UpdateSettingsCard({onOpenDialog}: Props) {
         <div>
           <strong>Software updates</strong>
           <span>
-            Current <span className="mono">{snap.currentVersion || "—"}</span>
+            Installed version: <b className="mono">{snap.currentVersion || "—"}</b>
             {snap.availableVersion ? (
               <>
-                {" · "}available <span className="mono">{snap.availableVersion}</span>
+                {" · "}available: <b className="mono">{snap.availableVersion}</b>
               </>
             ) : null}
             {" · "}

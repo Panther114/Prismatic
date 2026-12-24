@@ -36,6 +36,8 @@ struct BackupManifest {
     tracks: Vec<BackupTrack>,
     playlists: Vec<Playlist>,
     overrides: HashMap<String, Override>,
+    /// Titles, artists and albums found on the internet.
+    details: details::Store,
     prefs: Option<PlayerPrefs>,
     watch_folders: Vec<WatchFolder>,
 }
@@ -240,7 +242,20 @@ fn export_inner(
                 }
             }
         }
+        // Lyrics travel the same way as `lyrics/<id>.json`.
+        for id in &kept {
+            if let Some(bytes) = lyrics::read(paths, id) {
+                zip.start_file(format!("lyrics/{id}.json"), zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated))
+                    .map_err(display_err)?;
+                zip.write_all(&bytes).map_err(display_err)?;
+            }
+        }
         manifest.overrides = overrides
+            .into_iter()
+            .filter(|(id, _)| kept.contains(id.as_str()))
+            .collect();
+        manifest.details = details::load(paths)
             .into_iter()
             .filter(|(id, _)| kept.contains(id.as_str()))
             .collect();
@@ -515,6 +530,16 @@ fn import_inner(
             })?;
         }
 
+        if !manifest.details.is_empty() {
+            state::update(&details::path(paths), |current: &mut details::Store| {
+                for (old, found) in &manifest.details {
+                    let id = id_map.get(old).cloned().unwrap_or_else(|| old.clone());
+                    current.entry(id).or_insert_with(|| found.clone());
+                }
+                Ok(())
+            })?;
+        }
+
         let cover_entries: Vec<String> = archive
             .file_names()
             .filter(|name| name.starts_with("covers/") && !name.contains(".."))
@@ -527,6 +552,25 @@ fn import_inner(
                 let mut bytes = Vec::new();
                 if entry.take(20 * 1024 * 1024).read_to_end(&mut bytes).is_ok() {
                     let _ = covers::write_custom(paths, &id, &bytes);
+                }
+            }
+        }
+
+        let lyric_entries: Vec<String> = archive
+            .file_names()
+            .filter(|name| name.starts_with("lyrics/"))
+            .map(str::to_owned)
+            .collect();
+        for name in lyric_entries {
+            let Some(old) = Path::new(&name).file_stem().and_then(|v| v.to_str()) else { continue };
+            let id = id_map.get(old).cloned().unwrap_or_else(|| old.to_owned());
+            if lyrics::read(paths, &id).is_some() {
+                continue;
+            }
+            if let Ok(entry) = archive.by_name(&name) {
+                let mut bytes = Vec::new();
+                if entry.take(8 * 1024 * 1024).read_to_end(&mut bytes).is_ok() {
+                    let _ = lyrics::write(paths, &id, &bytes);
                 }
             }
         }

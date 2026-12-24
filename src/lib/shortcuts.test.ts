@@ -26,7 +26,7 @@ describe("resolveShortcut", () => {
   it("keeps modifier shortcuts", () => {
     expect(resolveShortcut(key({key: "o", ctrlKey: true}))).toBe("import");
     expect(resolveShortcut(key({key: "f", metaKey: true}))).toBe("search");
-    expect(resolveShortcut(key({key: "4", altKey: true}))).toBe("nowPlaying");
+    expect(resolveShortcut(key({key: "3", altKey: true}))).toBe("nowPlaying");
   });
 
   it("ignores unmapped keys", () => {
@@ -40,7 +40,7 @@ describe("resolveShortcut", () => {
       key({key: "ArrowLeft", shiftKey: true}), key({key: "ArrowRight", shiftKey: true}), key({key: "["}), key({key: "]"}),
       key({key: "ArrowUp"}), key({key: "ArrowDown"}), key({key: "m"}), key({key: "s"}), key({key: "r"}), key({key: "/"}),
       key({key: "q"}), key({key: "1", altKey: true}), key({key: "2", altKey: true}), key({key: "3", altKey: true}),
-      key({key: "4", altKey: true}), key({key: "5", altKey: true}), key({key: "6", altKey: true}), key({key: "e"}), key({key: "c"}), key({key: "o", ctrlKey: true}), key({key: "?"}),
+      key({key: "4", altKey: true}), key({key: "5", altKey: true}), key({key: "6", altKey: true}), key({key: "e"}), key({key: "c"}), key({key: "l"}), key({key: "o", ctrlKey: true}), key({key: "?"}),
     ];
     for (const sample of samples) {
       const action = resolveShortcut(sample);

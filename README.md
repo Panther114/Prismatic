@@ -11,9 +11,11 @@ Prismatic is a desktop music player for Windows and macOS with a local library, 
 - **Fast library** — songs, albums, artists, search, sort, favorites, recent, virtualized rows, right-click menu and multi-select
 - **Audio analysis** — estimated bandwidth score, integrated loudness, peak level and spectral distribution
 - **Sound enhancement** — library-relative loudness matching, automatic headphone selection on Windows, AutoEQ import, ten-band EQ, optional crossfeed and a look-ahead limiter. Holding `C` compares the original at a matched level. The `E` key toggles processing.
+- **Automatic song details** — missing artists, albums and covers are completed and untidy titles corrected from Apple Music and NetEase Cloud Music, without changing audio files
+- **Synchronized lyrics** — automatic lookup on LRCLIB and NetEase Cloud Music, word-by-word highlighting where available, translation and pronunciation lines, seeking by line, timing correction, LRC import and offline storage
 - **Library editing** — individual or batch title, artist and album edits, optional file tagging, artwork search and cropping
-- **Backup and restore** — a ZIP archive of audio files, playlists, metadata edits and settings
-- **Persistent player** — keeps going while you browse, minimize, or switch tabs; resumes the last track and position after a restart
+- **Backup and restore** — a ZIP archive of audio files, playlists, metadata edits, lyrics and settings
+- **Persistent player** — continues during navigation and while the window is minimized; resumes the last track and position after a restart
 - **Queue you control** — shuffle, repeat, drag to reorder, play next
 - **Speed & sleep timer** — 0.5×–2× with pitch preserved; fade out after 15/30/60 minutes or at the end of the track
 - **Keyboard first** — press `?` for every shortcut
@@ -21,7 +23,7 @@ Prismatic is a desktop music player for Windows and macOS with a local library, 
 - **Now Playing** — audio-reactive visuals without a heavy desktop runtime
 - **Offline Studio** — export visuals on-device
 - **Playlists** — compact table index, one-row header with Play/Shuffle, dense track rows with now-playing marker, drag-to-reorder, remove with Undo
-- **Playlist zip** — export a set as a zip of audio files; import zip to forge a playlist
+- **Playlist zip** — export a set as a zip of audio files; import a zip to create a playlist
 - **Desktop shell** — Tauri 2 on Windows/macOS (~2.5 MiB installer on Windows)
 - **Auto-update** — signed updates from GitHub Releases (2.1.2+)
 

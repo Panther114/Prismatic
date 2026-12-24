@@ -1,3 +1,43 @@
+# Prismatic 2.5.1
+
+## Automatic song details
+
+- A missing artist, album or cover is completed in the background from Apple Music and NetEase Cloud Music. A result is used only when title, artist and length identify the release.
+- Titles taken from file names or video sites, such as “Artist《Title》lyrics video”, are replaced by the title of the release. If no release is found, only the additions of the video site are removed.
+- Details stored in the audio file and edited details are kept, and audio files are not changed. A message offers to undo the result. The lookup can be turned off in Settings. Backups include the details.
+
+## Lyrics
+
+- Lyrics are found for songs whose title still contains the artist or additions of a video site.
+- Staff credits in two languages and placeholder lines are no longer shown as lyrics.
+- Lyrics of newly added songs are fetched in advance instead of at the first playback.
+
+# Prismatic 2.5.0
+
+## Lyrics
+
+- Now Playing shows lyrics that follow the song. Missing lyrics are looked up on LRCLIB and NetEase Cloud Music when a song starts and are stored for offline use.
+- Words light up as they are sung where word timing exists. Translation and pronunciation lines can be shown or hidden.
+- Selecting a line moves playback to it. Scrolling pauses the automatic movement for five seconds. The timing can be corrected in steps of 0.1 s.
+- A search window lists other versions with a preview and opens LRC or text files. LRC files beside a song and lyrics inside the audio file take precedence.
+- The L key and a button in the player show or hide lyrics. Automatic lookup can be turned off in Settings. Backups include lyrics.
+
+## Interface
+
+- Labels in the speed and sleep timer menu no longer overflow their buttons.
+- Column headings align with the song list, and equalizer values align with their sliders.
+- Settings uses the full width in two columns. Page titles, spacing and small window layouts are consistent.
+- Chinese, Japanese and Korean text uses one matching font.
+- Alt+3, Alt+4 and Alt+5 open Now Playing, Sound and Studio, in the order of the navigation.
+
+## Corrections
+
+- The live spectrum no longer stops permanently after an animation timing error.
+- Restoring a removed song from a watched folder keeps its edited details and cover.
+- Keyboard shortcuts work after a switch was used.
+
+---
+
 # Prismatic 2.4.0
 
 ## Playback and sound processing

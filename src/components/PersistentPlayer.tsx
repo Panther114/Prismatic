@@ -1,5 +1,5 @@
 import {
-  AudioLines, Heart, ListMusic, LoaderCircle, Maximize2, Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1,
+  AudioLines, Heart, ListMusic, LoaderCircle, Maximize2, MicVocal, Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1,
   Volume2, VolumeX,
 } from "lucide-react";
 import {memo} from "react";
@@ -20,6 +20,7 @@ type Props = {
   favorite: boolean;
   enhanced: boolean;
   queueOpen: boolean;
+  lyricsOpen: boolean;
   volume: number;
   muted: boolean;
   shuffle: boolean;
@@ -42,6 +43,7 @@ type Props = {
   onToggleFavorite: () => void;
   onOpenSound: () => void;
   onToggleQueue: () => void;
+  onToggleLyrics: () => void;
   onToggleCompact: () => void;
 };
 
@@ -110,6 +112,7 @@ export function PersistentPlayer(props: Props) {
       <div className="player-tools">
         <PlayerOptions rate={props.rate} sleep={props.sleep} onRate={props.onRate} onSleep={props.onSleep} />
         <button type="button" className={`player-sound ${props.enhanced ? "active" : ""}`} onClick={props.onOpenSound} aria-label="Sound settings" title={props.enhanced ? "Sound: enhancer on" : "Sound: enhancer off"}><AudioLines size={17} /></button>
+        <button type="button" className={`player-lyrics ${props.lyricsOpen ? "active" : ""}`} onClick={props.onToggleLyrics} disabled={!track} aria-pressed={props.lyricsOpen} aria-label="Lyrics" title="Lyrics"><MicVocal size={17} /></button>
         <button type="button" className={props.queueOpen ? "active" : ""} onClick={props.onToggleQueue} aria-expanded={props.queueOpen} aria-label="Queue" title="Queue"><ListMusic size={17} /></button>
         <button type="button" onClick={props.onToggleMute} aria-label={props.muted ? "Unmute" : "Mute"}>
           {props.muted || props.volume === 0 ? <VolumeX size={17} /> : props.volume < 0.5 ? <Volume1 size={17} /> : <Volume2 size={17} />}

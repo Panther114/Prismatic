@@ -110,7 +110,8 @@ export const VisualizerCanvas = memo(function VisualizerCanvas({analyser, playin
       request = requestAnimationFrame(tick);
       // Slightly early frames count, otherwise a 60 Hz screen would drop to 20 fps.
       if (now - last < interval - 4) return;
-      const seconds = Math.min(0.1, (now - last) / 1000);
+      // A frame can carry an earlier time than the effect that requested it.
+      const seconds = Math.max(0, Math.min(0.1, (now - last) / 1000));
       last = now;
       if (analyser && levels && playing) {
         analyser.getFloatFrequencyData(levels);

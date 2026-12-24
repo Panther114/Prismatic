@@ -42,7 +42,6 @@ export const StudioView = memo(function StudioView({track, exports, cloudMode}: 
     <div className="utility-view studio-view">
       <div className="utility-heading row">
         <div>
-          <span>Studio</span>
           <h1>Video export</h1>
           <p>Renders the song with its live spectrum as a WebM video in stereo. Whole playlists are exported from the Playlists page.</p>
         </div>

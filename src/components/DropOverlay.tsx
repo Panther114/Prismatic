@@ -6,7 +6,7 @@ export function DropOverlay({visible}: {visible: boolean}) {
     <div className="drop-overlay" aria-hidden="true">
       <div className="drop-overlay-card">
         <CloudUpload size={34} strokeWidth={1.4} />
-        <strong>Drop to add to your library</strong>
+        <strong>Drop to add to the library</strong>
         <span>Audio files and folders</span>
       </div>
     </div>

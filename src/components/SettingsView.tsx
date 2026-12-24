@@ -1,7 +1,8 @@
-import {CloudUpload, FilePlus2, FolderOpen, FolderPlus, LoaderCircle, Play, Trash2} from "lucide-react";
+import {CloudUpload, FilePlus2, FolderOpen, FolderPlus, LoaderCircle, MicVocal, Tags, Play, Trash2} from "lucide-react";
 import {memo, useState} from "react";
 import {isTauri, removalDestination} from "../api";
 import type {LibraryApi} from "../hooks/useLibrary";
+import {DEFAULT_LYRICS} from "../lib/playerPrefs";
 import type {PlayerPrefs, WatchFolder} from "../types";
 import {BackupCard} from "./BackupCard";
 import {SettingToggle} from "./SettingToggle";
@@ -52,6 +53,7 @@ export const SettingsView = memo(function SettingsView(props: Props) {
           : "Playback, library folders, backup and updates."}</p>
       </div>
 
+      <div className="settings-cards">
       <section className="watch-panel settings-card" aria-label="Playback">
         <div className="watch-panel-head">
           <Play size={16} />
@@ -70,6 +72,40 @@ export const SettingsView = memo(function SettingsView(props: Props) {
           onChange={(checked) => props.onPrefs({visualizerQuality: checked ? "high" : "low"})}
         />
       </section>
+
+      <section className="watch-panel settings-card" aria-label="Lyrics">
+        <div className="watch-panel-head">
+          <MicVocal size={16} />
+          <div>
+            <strong>Lyrics</strong>
+            <span>Lyrics stored in the audio file or in an LRC file beside it come first.</span>
+          </div>
+        </div>
+        <SettingToggle
+          label="Automatic lyrics"
+          description={`Looks up missing lyrics when a song starts. Its title and first artist are sent to LRCLIB${isTauri ? " and NetEase Cloud Music" : ""}; the result is stored on this device.`}
+          checked={(prefs.lyrics ?? DEFAULT_LYRICS).auto}
+          onChange={(auto) => props.onPrefs({lyrics: {...DEFAULT_LYRICS, ...prefs.lyrics, auto}})}
+        />
+      </section>
+
+      {isTauri ? (
+        <section className="watch-panel settings-card" aria-label="Song details">
+          <div className="watch-panel-head">
+            <Tags size={16} />
+            <div>
+              <strong>Song details</strong>
+              <span>Details stored in the audio file and edited details are kept. Audio files are not changed.</span>
+            </div>
+          </div>
+          <SettingToggle
+            label="Automatic song details"
+            description="Looks up a missing artist, album or cover and corrects titles taken from file names or video sites. The title and artist are sent to Apple Music and NetEase Cloud Music."
+            checked={prefs.autoDetails !== false}
+            onChange={(autoDetails) => props.onPrefs({autoDetails})}
+          />
+        </section>
+      ) : null}
 
       <section className="watch-panel settings-card import-panel" aria-label="Import">
         <div className="watch-panel-head">
@@ -165,6 +201,7 @@ export const SettingsView = memo(function SettingsView(props: Props) {
         </div>
         <button type="button" className="secondary-button danger" disabled={!props.songCount} onClick={props.onClear}>Clear library…</button>
       </section>
+      </div>
     </div>
   );
 });

@@ -11,6 +11,7 @@ const SINGLE_ACTS = [
 const aliases = new Map([
   ["hiroyukisawano", "sawanohiroyuki"], ["澤野弘之", "sawanohiroyuki"],
   ["知更鳥", "robin"], ["知更鸟", "robin"], ["周深", "zhoushen"],
+  ["山本康太", "kohtayamamoto"], ["岡部啓一", "keiichiokabe"], ["当山みれい", "mirei"], ["當山みれい", "mirei"],
 ]);
 
 /** Compares names regardless of case, spacing, punctuation and full-width forms. */

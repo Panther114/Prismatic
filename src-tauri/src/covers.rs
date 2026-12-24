@@ -29,7 +29,7 @@ pub struct CoverCandidate {
     score: u8,
 }
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     static SHARED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| {
@@ -145,7 +145,7 @@ fn allowed_host(url: &str) -> bool {
     host.ends_with(".mzstatic.com") || host.ends_with(".music.126.net")
 }
 
-fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+pub fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     if !allowed_host(url) {
         return Err("Refusing to download artwork from an unknown host".into());
     }
@@ -242,31 +242,42 @@ pub fn clean_query(text: &str) -> String {
         .to_owned()
 }
 
-struct Hit {
+/// One song in a catalogue, with the artwork of its album.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hit {
     source: &'static str,
     title: String,
+    /// Alternative and translated titles.
+    aliases: Vec<String>,
     artist: String,
     album: String,
+    /// Seconds; 0 when unknown.
+    duration: f64,
+    #[serde(skip)]
     thumb_url: String,
     url: String,
     size: u32,
 }
 
-fn search_itunes(agent: &ureq::Agent, term: &str) -> Vec<Hit> {
-    let Ok(response) = agent
+/// Japanese releases are listed under their original names only in Japan.
+fn storefront(term: &str) -> &'static str {
+    let kana = |c| ('\u{3040}'..='\u{30ff}').contains(&c);
+    if term.chars().any(kana) { "JP" } else { "US" }
+}
+
+pub fn search_itunes(agent: &ureq::Agent, term: &str, limit: u32) -> Result<Vec<Hit>, String> {
+    let response = agent
         .get("https://itunes.apple.com/search")
         .query("term", term)
         .query("media", "music")
         .query("entity", "song")
-        .query("limit", "10")
+        .query("country", storefront(term))
+        .query("limit", &limit.to_string())
         .call()
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = response.into_json::<serde_json::Value>() else {
-        return Vec::new();
-    };
-    body["results"]
+        .map_err(display_err)?;
+    let body = response.into_json::<serde_json::Value>().map_err(display_err)?;
+    Ok(body["results"]
         .as_array()
         .map(|items| {
             items
@@ -276,6 +287,8 @@ fn search_itunes(agent: &ureq::Agent, term: &str) -> Vec<Hit> {
                     Some(Hit {
                         source: "Apple Music",
                         title: item["trackName"].as_str().unwrap_or_default().to_owned(),
+                        aliases: Vec::new(),
+                        duration: item["trackTimeMillis"].as_f64().unwrap_or_default() / 1000.0,
                         artist: item["artistName"].as_str().unwrap_or_default().to_owned(),
                         album: item["collectionName"]
                             .as_str()
@@ -288,21 +301,21 @@ fn search_itunes(agent: &ureq::Agent, term: &str) -> Vec<Hit> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
-fn search_netease(agent: &ureq::Agent, term: &str) -> Vec<Hit> {
-    let Ok(response) = agent
+pub fn search_netease(agent: &ureq::Agent, term: &str, limit: u32) -> Result<Vec<Hit>, String> {
+    let response = agent
         .post("https://music.163.com/api/cloudsearch/pc")
         .set("Referer", "https://music.163.com/")
-        .send_form(&[("s", term), ("type", "1"), ("limit", "10"), ("offset", "0")])
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = response.into_json::<serde_json::Value>() else {
-        return Vec::new();
-    };
-    body["result"]["songs"]
+        .send_form(&[("s", term), ("type", "1"), ("limit", &limit.to_string()), ("offset", "0")])
+        .map_err(display_err)?;
+    let body = response.into_json::<serde_json::Value>().map_err(display_err)?;
+    // Refused requests are answered with status 200 and an error code.
+    if body["code"].as_i64().is_some_and(|code| code != 200) {
+        return Err("NetEase refused the search".into());
+    }
+    Ok(body["result"]["songs"]
         .as_array()
         .map(|items| {
             items
@@ -320,9 +333,17 @@ fn search_netease(agent: &ureq::Agent, term: &str) -> Vec<Hit> {
                                 .join(", ")
                         })
                         .unwrap_or_default();
+                    let aliases = ["tns", "alia"]
+                        .iter()
+                        .filter_map(|key| item[*key].as_array())
+                        .flatten()
+                        .filter_map(|name| name.as_str().map(str::to_owned))
+                        .collect();
                     Some(Hit {
                         source: "NetEase",
                         title: item["name"].as_str().unwrap_or_default().to_owned(),
+                        aliases,
+                        duration: item["dt"].as_f64().unwrap_or_default() / 1000.0,
                         artist: artists,
                         album: item["al"]["name"].as_str().unwrap_or_default().to_owned(),
                         thumb_url: format!("{pic}?param=300y300"),
@@ -332,7 +353,7 @@ fn search_netease(agent: &ureq::Agent, term: &str) -> Vec<Hit> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 pub fn search(
@@ -361,8 +382,8 @@ pub fn search(
         return Err("Enter a title to search for".into());
     }
     let (itunes, netease) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| search_itunes(&agent, &term));
-        let b = scope.spawn(|| search_netease(&agent, &term));
+        let a = scope.spawn(|| search_itunes(&agent, &term, 10).unwrap_or_default());
+        let b = scope.spawn(|| search_netease(&agent, &term, 10).unwrap_or_default());
         (a.join().unwrap_or_default(), b.join().unwrap_or_default())
     });
     let itunes = if itunes.is_empty()
@@ -371,7 +392,7 @@ pub fn search(
         && term != title
         && !title.is_empty()
     {
-        search_itunes(&agent, &title)
+        search_itunes(&agent, &title, 10).unwrap_or_default()
     } else {
         itunes
     };

@@ -251,8 +251,8 @@ function TrackTable({tracks, selectedId, checkedIds, favoriteIds, sort, directio
   const {start, end, before, after} = useVirtualRows(scroller, list, tracks.length, ROW_HEIGHT);
   return (
     <div className="song-table">
-      <TrackColumnHeader sort={sort} direction={direction} onSort={onSort} />
       <div ref={scroller} className="song-list custom-scroll">
+        <TrackColumnHeader sort={sort} direction={direction} onSort={onSort} />
         <div ref={list} style={{paddingTop: before, paddingBottom: after}}>
           {tracks.slice(start, end).map((track) => (
             <TrackRow

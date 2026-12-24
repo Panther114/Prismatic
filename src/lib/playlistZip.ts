@@ -74,7 +74,7 @@ export async function importPlaylistZip(options: {
       imported: number;
       skipped: number;
     }>("import_playlist_zip", {zipPath});
-    options.onProgress?.("Forging playlist…", 0.95);
+    options.onProgress?.("Creating playlist…", 0.95);
     await options.refreshTracks();
     if (!result.trackIds?.length) {
       throw new Error("No supported audio files found in the zip.");

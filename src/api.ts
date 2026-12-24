@@ -1,6 +1,7 @@
 import {convertFileSrc, invoke} from "@tauri-apps/api/core";
 import {open} from "@tauri-apps/plugin-dialog";
 import {openPath, revealItemInDir} from "@tauri-apps/plugin-opener";
+import type {FoundDetails, SongSearch} from "./lib/songDetails";
 import type {Playlist, PlayerPrefs, Track, TrackEdit, TrackQuality, WatchFolder} from "./types";
 
 /** One artwork search result. Load both URLs through fetchCoverImage. */
@@ -27,6 +28,25 @@ export interface ArtworkBackend {
   setTrackCover(id: string, imageDataUrl: string): Promise<Track>;
   resetTrackCover(id: string): Promise<Track>;
   trackAnalysis(id: string): Promise<TrackQuality>;
+}
+
+/** Lyrics storage and lookup. Answers of the services are passed on unread; see lib/lyrics. */
+export interface LyricsBackend {
+  load(id: string): Promise<{saved: unknown; file?: string | null; embedded?: string | null}>;
+  /** Null forgets the stored lyrics. */
+  save(id: string, lyrics: unknown): Promise<void>;
+  search(title: string, artist: string, query?: string): Promise<{lrclib: unknown; netease: unknown; /** Every request was answered. */ complete: boolean}>;
+  /** Text of one NetEase song. */
+  fetch(id: number): Promise<unknown>;
+}
+
+/** Desktop only: song details from internet catalogues; see lib/songDetails. */
+export interface DetailsBackend {
+  search(title: string, artist: string): Promise<SongSearch>;
+  /** `name` is the title in the file that a found title replaces. */
+  save(id: string, name: string, found: FoundDetails, retryAt: number): Promise<Track>;
+  /** Show the songs as they are in their files and do not look them up again. */
+  discard(ids: string[]): Promise<Track[]>;
 }
 
 export type HealthInfo = {
@@ -91,6 +111,7 @@ export type LibraryClearResult = {
 
 export interface PlatformBackend {
   readonly kind: "web" | "tauri";
+  readonly lyrics: LyricsBackend;
   health(): Promise<HealthInfo>;
   tracks(): Promise<Track[]>;
   libraryMeta(): Promise<LibraryMeta>;
@@ -123,6 +144,7 @@ export interface PlatformBackend {
   exports?: ExportBackend;
   /** Desktop only: artwork search/editing and measured quality. */
   artwork?: ArtworkBackend;
+  details?: DetailsBackend;
 }
 
 
@@ -162,8 +184,32 @@ function importResult({tracks, imported, skipped}: ServerImport): ImportResult {
   };
 }
 
+const lyricsKey = (id: string) => `prismatic.lyrics.${id}`;
+
+/** Browsers may ask LRCLIB directly; NetEase does not allow requests from other pages. */
+const webLyrics: LyricsBackend = {
+  async load(id) {
+    try {
+      return {saved: JSON.parse(localStorage.getItem(lyricsKey(id)) ?? "null") as unknown};
+    } catch {
+      return {saved: null};
+    }
+  },
+  async save(id, lyrics) {
+    if (lyrics) localStorage.setItem(lyricsKey(id), JSON.stringify(lyrics));
+    else localStorage.removeItem(lyricsKey(id));
+  },
+  async search(title, artist, query) {
+    const params: Record<string, string> = query ? {q: query} : {track_name: title, artist_name: artist};
+    const signal = AbortSignal.timeout(15_000);
+    return {lrclib: await json<unknown>(`https://lrclib.net/api/search?${new URLSearchParams(params)}`, {signal}), netease: null, complete: true};
+  },
+  fetch: () => Promise.resolve(null),
+};
+
 class WebBackend implements PlatformBackend {
   readonly kind = "web" as const;
+  readonly lyrics = webLyrics;
   health = () => json<HealthInfo>("/api/health");
   tracks = () => json<Track[]>("/api/tracks");
   libraryMeta = () => json<LibraryMeta>("/api/library/meta");
@@ -259,7 +305,18 @@ const tauriArtwork: ArtworkBackend = {
 
 class TauriBackend implements PlatformBackend {
   readonly kind = "tauri" as const;
+  readonly lyrics: LyricsBackend = {
+    load: (id) => invoke("track_lyrics", {id}),
+    save: (id, lyrics) => invoke("save_lyrics", {id, lyrics}),
+    search: (title, artist, query) => invoke("search_lyrics", {title, artist, query: query ?? null}),
+    fetch: (id) => invoke("fetch_lyrics", {id}),
+  };
   readonly artwork = tauriArtwork;
+  readonly details: DetailsBackend = {
+    search: (title, artist) => invoke<SongSearch>("search_songs", {title, artist}),
+    save: async (id, name, found, retryAt) => mapDesktopTrack(await invoke<DesktopTrack>("save_details", {id, name, found, retryAt})),
+    discard: async (ids) => (await invoke<DesktopTrack[]>("discard_details", {ids})).map(mapDesktopTrack),
+  };
   health = () => invoke<HealthInfo>("health");
   async tracks() {
     return (await invoke<DesktopTrack[]>("tracks")).map(mapDesktopTrack);

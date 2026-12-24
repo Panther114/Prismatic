@@ -1,4 +1,4 @@
-import type {LibrarySort, PlayerPrefs, RepeatMode} from "../types";
+import type {LibrarySort, LyricsPrefs, PlayerPrefs, RepeatMode} from "../types";
 import {api} from "../api";
 import {DEFAULT_ENHANCER, normalizeEnhancer} from "./enhancerSettings";
 import {gainToVolume} from "./loudness";
@@ -12,6 +12,13 @@ export const MAX_RATE = 2;
 export function normalizeRate(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 1;
   return Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, value)) * 20) / 20;
+}
+
+export const DEFAULT_LYRICS: LyricsPrefs = {auto: true, shown: true, translation: true, romanized: false};
+
+function normalizeLyrics(raw: Partial<LyricsPrefs> | undefined): LyricsPrefs {
+  const flag = (key: keyof LyricsPrefs) => (typeof raw?.[key] === "boolean" ? raw[key] : DEFAULT_LYRICS[key]);
+  return {auto: flag("auto"), shown: flag("shown"), translation: flag("translation"), romanized: flag("romanized")};
 }
 
 const defaults: PlayerPrefs = {
@@ -28,6 +35,8 @@ const defaults: PlayerPrefs = {
   compactPlayer: false,
   librarySortDirection: "asc",
   enhancer: DEFAULT_ENHANCER,
+  lyrics: DEFAULT_LYRICS,
+  autoDetails: true,
 };
 
 function parseRepeat(value: unknown): RepeatMode {
@@ -67,6 +76,8 @@ export function normalize(raw: Partial<PlayerPrefs> | null | undefined): PlayerP
     compactPlayer: Boolean(raw?.compactPlayer),
     librarySortDirection: raw?.librarySortDirection === "desc" ? "desc" : "asc",
     enhancer: normalizeEnhancer(raw?.enhancer),
+    lyrics: normalizeLyrics(raw?.lyrics),
+    autoDetails: raw?.autoDetails !== false,
   };
 }
 

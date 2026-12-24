@@ -1,4 +1,5 @@
 import type {EnhancerSettings} from "./lib/enhancerSettings";
+import type {DetailsLookup} from "./lib/songDetails";
 
 export type Track = {
   id: string;
@@ -28,6 +29,8 @@ export type Track = {
   addedAt?: number;
   /** Opened from outside the library without being copied into it. */
   external?: boolean;
+  /** Desktop library only: which details the file lacks. */
+  lookup?: DetailsLookup | null;
 };
 
 export type QualityGrade = "excellent" | "high" | "good" | "fair" | "low";
@@ -77,6 +80,15 @@ export type RenderJob = {
 };
 
 /** play = Now Playing; sound = enhancer; studio = video export */
+export type LyricsPrefs = {
+  /** Look lyrics up on the internet when a song starts. */
+  auto: boolean;
+  /** Show them on the Now Playing page. */
+  shown: boolean;
+  translation: boolean;
+  romanized: boolean;
+};
+
 export type View = "library" | "playlists" | "play" | "sound" | "studio" | "settings";
 export type LibraryMode = "songs" | "albums" | "artists";
 /** Fields exposed by the library table's sortable column headers. */
@@ -111,6 +123,9 @@ export type PlayerPrefs = {
   compactPlayer?: boolean;
   librarySortDirection?: "asc" | "desc";
   enhancer?: EnhancerSettings;
+  lyrics?: LyricsPrefs;
+  /** Look missing song details up on the internet. */
+  autoDetails?: boolean;
 };
 
 export type QueueSource =
